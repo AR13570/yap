@@ -18,58 +18,23 @@ enum ScreenContext {
     private static let lock = NSLock()
 
     /// Apps where Markdown inline backticks (`Transcriber.swift`, `.env`, `snake_case`) are
-    /// rendered or expected: AI coding clients, editors, terminals, developer tools, and browsers.
-    /// Plain-text chat/email/notes apps (iMessage, WhatsApp, Mail, Notes) stay plain text.
-    private static let plainTextApps: Set<String> = [
-        "com.apple.MobileSMS",
-        "net.whatsapp.WhatsApp",
-        "net.whatsapp.WhatsAppDesktop",
-        "com.apple.mail",
-        "com.apple.Notes",
-        "com.apple.TextEdit",
-        "com.apple.iWork.Pages",
-        "com.apple.iWork.Keynote",
-        "com.apple.iWork.Numbers",
-        "ru.keepcoder.Telegram",
-        "org.whispersystems.signal-desktop",
-    ]
-
+    /// rendered as Markdown rather than interpreted as shell command substitution or raw source code.
+    /// Shells (Terminal, iTerm, Ghostty, Warp), raw code editors, browsers (plain forms/Gmail),
+    /// and plain-text chat/email/notes apps stay literal plain text.
     private static let markdownCodeApps: Set<String> = [
         "com.t3tools.t3code",
-        "com.microsoft.VSCode",
-        "com.microsoft.VSCodeInsiders",
-        "com.todesktop.230313mzl4w4u92",  // Cursor
-        "com.exafunction.windsurf",
-        "dev.zed.Zed",
-        "com.apple.dt.Xcode",
-        "com.apple.Terminal",
-        "com.googlecode.iterm2",
-        "com.mitchellh.ghostty",
-        "dev.warp.Warp-Stable",
-        "com.github.wez.wezterm",
-        "io.alacritty",
-        "net.kovidgoyal.kitty",
+        "com.anthropic.claudefordesktop",
+        "com.openai.chat",
         "com.tinyspeck.slackmacgap",
         "com.hnc.Discord",
         "com.linear",
         "notion.id",
         "md.obsidian",
-        "com.anthropic.claudefordesktop",
-        "com.openai.chat",
-        "com.raycast.macos",
-        "com.apple.Safari",
-        "com.google.Chrome",
-        "company.thebrowser.Browser",
-        "net.imput.helium",
-        "com.brave.Browser",
-        "org.mozilla.firefox",
     ]
 
     static func supportsInlineCode(bundleIdentifier: String?) -> Bool {
         guard let id = bundleIdentifier, !id.isEmpty else { return false }
-        if plainTextApps.contains(id) { return false }
-        if markdownCodeApps.contains(id) { return true }
-        return id.hasPrefix("com.jetbrains.") || id.hasPrefix("com.sublimetext.")
+        return markdownCodeApps.contains(id)
     }
 
     /// Visible text of the frontmost window, gathered within `budget` seconds: first the element
@@ -96,7 +61,10 @@ enum ScreenContext {
         }
 
         // What the user is typing into, and what surrounds the cursor, matters most.
-        if let focused = element(appElement, kAXFocusedUIElementAttribute) {
+        // Never read secure password fields (`AXSecureTextField`).
+        if let focused = element(appElement, kAXFocusedUIElementAttribute),
+            string(focused, kAXSubroleAttribute) != "AXSecureTextField"
+        {
             add(text(of: focused, role: string(focused, kAXRoleAttribute) ?? "", value: string(focused, kAXValueAttribute)))
         }
 

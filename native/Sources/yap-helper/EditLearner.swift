@@ -97,13 +97,36 @@ enum EditDiff {
                 continue
             }
 
+            // Never promote meaning-reversing antonym pairs ("Enable" -> "Disable", "start" -> "stop").
+            if removed.count == 1 && inserted.count == 1 && isMeaningReversal(wrong, right) { continue }
+
             guard isPlausibleCorrection(wrong: wrong, right: right) else { continue }
 
-            let unusual = inserted.contains { Vocabulary.isTerm($0) }
-                || (inserted.count == 1 && wrong.lowercased() == right.lowercased() && right != right.lowercased())
+            // Only promote on 1 sighting when the heard word isn't an everyday single English word
+            // (so fixing "cloud" -> "Claude" once doesn't hijack every future "cloud", while "Ania" -> "Anya" still learns immediately).
+            let heardIsEverydayWord = removed.count == 1 && Vocabulary.isEveryday(wrong)
+            let unusual = !heardIsEverydayWord && (
+                inserted.contains { Vocabulary.isTerm($0) }
+                    || (inserted.count == 1 && wrong.lowercased() == right.lowercased() && right != right.lowercased())
+            )
             results.append(LearnedCorrection(wrong: wrong, right: right, isUnusualTerm: unusual))
         }
         return results
+    }
+
+    private static let antonymPairs: Set<String> = [
+        "enable|disable", "enabled|disabled", "enabling|disabling",
+        "allow|deny", "allowed|denied", "accept|reject", "accepted|rejected",
+        "add|remove", "create|delete", "open|close", "start|stop", "show|hide",
+        "true|false", "yes|no", "on|off", "in|out", "up|down", "push|pull",
+        "include|exclude", "lock|unlock", "load|unload", "mount|unmount",
+        "connect|disconnect", "install|uninstall", "check|uncheck", "read|unread",
+        "valid|invalid", "visible|invisible", "active|inactive", "sync|async",
+    ]
+
+    private static func isMeaningReversal(_ a: String, _ b: String) -> Bool {
+        let la = a.lowercased(), lb = b.lowercased()
+        return antonymPairs.contains("\(la)|\(lb)") || antonymPairs.contains("\(lb)|\(la)")
     }
 
     /// True when `wrong` and `right` are orthographically or phonetically close enough to be an ASR
@@ -231,6 +254,7 @@ struct LearnedStore: Codable {
 /// Briefly observes the focused AX text element after a paste and reports any user corrections.
 final class EditObserver {
     private var timer: Timer?
+    private var generation: Int = 0
     private var element: AXUIElement?
     private var bundleID: String?
     private var pastedText = ""
@@ -247,6 +271,7 @@ final class EditObserver {
     private static let settleDelay: TimeInterval = 2.0
 
     func cancel() {
+        generation += 1
         timer?.invalidate()
         timer = nil
         element = nil
@@ -264,13 +289,15 @@ final class EditObserver {
             bundleID != Bundle.main.bundleIdentifier
         else { return }
 
+        let gen = self.generation
         self.pastedText = cleaned
         self.bundleID = bundleID
         self.onLearned = onLearned
         self.startedAt = Date()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.captureBaseline()
+            guard let self, self.generation == gen else { return }
+            self.captureBaseline()
         }
     }
 

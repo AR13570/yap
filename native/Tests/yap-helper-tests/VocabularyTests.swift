@@ -208,17 +208,27 @@ final class VocabularyTests: XCTestCase {
             Vocabulary.unifyWithinNote("Ask Mayank if my Yank can check Mayan's notes."),
             "Ask Mayank if Mayank can check Mayank's notes.")
         XCTAssertEqual(
-            Vocabulary.unifyWithinNote("Switch Codex to the new codecs endpoint."),
-            "Switch Codex to the new Codex endpoint.")
-        XCTAssertEqual(
             Vocabulary.unifyWithinNote("Compare Gemini against Gemni on the benchmark."),
             "Compare Gemini against Gemini on the benchmark.")
         XCTAssertEqual(
             Vocabulary.unifyWithinNote("We use OpenRouter because open router has lower latency."),
             "We use OpenRouter because OpenRouter has lower latency.")
-        // Ordinary words without a matching canonical term in the same note stay untouched.
-        let clean = "Check the locks and the logs on the server today."
-        XCTAssertEqual(Vocabulary.unifyWithinNote(clean), clean)
+        // Everyday English words, distinct names, and email addresses must NEVER be corrupted.
+        for safe in [
+            "Check the locks and the logs on the server today.",
+            "Ask Apple whether we can apply for the program.",
+            "Ask Stripe to strip the metadata first.",
+            "After writing Rust all day I took a rest.",
+            "Claude works great with the cloud storage bucket.",
+            "Notion is rolling out nation wide next month.",
+            "I used Codex to compare two codecs.",
+            "Invite Brian and Bryan to the call.",
+            "Tell Christina and Christine to review both.",
+            "Tell Johnathan and Jonathan to review both. Jonathan has the file.",
+            "Tell Brian to email bryan@example.com about the trip.",
+        ] {
+            XCTAssertEqual(Vocabulary.unifyWithinNote(safe), safe, safe)
+        }
     }
 
     func testNearMissCheckIsFast() {

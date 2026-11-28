@@ -74,6 +74,9 @@ enum Vocabulary {
         pattern: #"\b(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[A-Za-z][A-Za-z0-9_-]*\.(?:swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|env|plist|dmg|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock)\b"#)
 
     /// Extracts file paths, all of their trailing sub-paths, and standalone code filenames visible on screen.
+    /// Strips `http(s)://` URLs first so web URLs never leak fake local file paths (`doc/install.md`).
+    private static let urlRegex = try! NSRegularExpression(pattern: #"https?://\S+"#, options: .caseInsensitive)
+
     static func filePaths(in texts: [String]) -> [String] {
         var seen: Set<String> = []
         var result: [String] = []
@@ -81,12 +84,13 @@ enum Vocabulary {
             guard seen.insert(path).inserted else { return }
             result.append(path)
         }
-        for text in texts {
+        for rawText in texts {
+            let text = urlRegex.stringByReplacingMatches(
+                in: rawText, range: NSRange(rawText.startIndex..., in: rawText), withTemplate: " ")
             let full = NSRange(text.startIndex..., in: text)
             for match in screenFilePath.matches(in: text, range: full) {
                 guard let range = Range(match.range, in: text) else { continue }
                 let path = String(text[range])
-                // Skip URLs (`https://...` already excluded by `:`, guard domains like `github.com/user/repo.git` only if valid).
                 add(path)
                 let parts = path.split(separator: "/").map(String.init)
                 if parts.count >= 2 {
@@ -104,12 +108,25 @@ enum Vocabulary {
         return result.sorted { $0.count > $1.count }
     }
 
+    /// Prose words that commonly precede a file path or filename ("Open X", "Fix bug in X", "Add to X")
+    /// and must NEVER be swallowed into a filename/path replacement.
+    private static let pathLeadBlockers: Set<String> = [
+        "in", "to", "of", "on", "at", "by", "as", "or", "if", "for", "from", "with", "into", "over",
+        "the", "a", "an", "my", "our", "your", "this", "that", "these", "those", "and", "but",
+        "open", "edit", "read", "run", "fix", "see", "view", "check", "update", "delete", "remove",
+        "add", "create", "change", "modify", "inspect", "review", "test", "build", "compile", "inside", "file",
+    ]
+
     /// Snaps spoken file paths (`Test/yap-helper test/formatter test.swift`) and split filenames
     /// (`formatter test.swift`) to exact file paths/names visible on screen (`Tests/yap-helper-tests/FormatterTests.swift`).
+    /// Never swallows an action/preposition word before an exact filename (`Open DisfluencyCleaner.swift`,
+    /// `Fix the bug in Transcriber.swift`), and never overwrites an already-valid single-token path (`src/Router.ts`)
+    /// with a different path (`src/Routes.ts`).
     static func snapPaths(_ text: String, to paths: [String]) -> String {
         guard !paths.isEmpty else { return text }
         struct PathTarget {
             let raw: String
+            let lower: String
             let segments: [String]
             let norm: [UInt8]
             let lastNorm: [UInt8]
@@ -121,6 +138,7 @@ enum Vocabulary {
             let ext = last.split(separator: ".").last.map { $0.lowercased() } ?? ""
             return PathTarget(
                 raw: p,
+                lower: p.lowercased(),
                 segments: segs,
                 norm: normalized(p),
                 lastNorm: normalized(last),
@@ -136,10 +154,44 @@ enum Vocabulary {
         if !slashTargets.isEmpty {
             let matches = spokenPathSpan.matches(in: out, range: NSRange(out.startIndex..., in: out))
             for match in matches.reversed() {
-                guard let range = Range(match.range, in: out) else { continue }
-                let surface = String(out[range])
+                guard let fullRange = Range(match.range, in: out) else { continue }
+                let fullSurface = String(out[fullRange])
+                // Trim a leading prose verb/preposition ("Open Test/..." -> keep "Open ", match "Test/...").
+                var range = fullRange
+                var surface = fullSurface
+                if let firstSlash = surface.firstIndex(of: "/"),
+                    let firstSpace = surface[..<firstSlash].firstIndex(of: " ")
+                {
+                    let lead = String(surface[..<firstSpace])
+                    if pathLeadBlockers.contains(lead.lowercased()) {
+                        let afterSpace = surface.index(after: firstSpace)
+                        let trimOffset = surface.distance(from: surface.startIndex, to: afterSpace)
+                        range = out.index(fullRange.lowerBound, offsetBy: trimOffset)..<fullRange.upperBound
+                        surface = String(out[range])
+                    }
+                }
+                // Trim a trailing prose word after an extension ("src/Button.tsx for" -> keep " for").
+                if let lastDot = surface.lastIndex(of: "."),
+                    let spaceAfterDot = surface[lastDot...].firstIndex(of: " ")
+                {
+                    let keepLen = surface.distance(from: surface.startIndex, to: spaceAfterDot)
+                    range = range.lowerBound..<out.index(range.lowerBound, offsetBy: keepLen)
+                    surface = String(out[range])
+                }
+
                 let segs = surface.split(separator: "/").map(String.init)
                 guard segs.count >= 2 else { continue }
+                let surfaceLower = surface.lowercased()
+                let hasSpaces = surface.contains(" ")
+
+                // Exact case-insensitive match always snaps cleanly; never fuzzy-overwrite a spaceless path
+                // like `src/Router.ts` with a different path `src/Routes.ts`!
+                if let exact = slashTargets.first(where: { $0.lower == surfaceLower }) {
+                    if surface != exact.raw { out.replaceSubrange(range, with: exact.raw) }
+                    continue
+                }
+                guard hasSpaces else { continue }
+
                 let last = segs.last ?? ""
                 let hasExt = last.contains(".")
                 let ext = hasExt ? (last.split(separator: ".").last.map { $0.lowercased() } ?? "") : ""
@@ -167,25 +219,45 @@ enum Vocabulary {
         if !fileTargets.isEmpty {
             let matches = spokenFileSpan.matches(in: out, range: NSRange(out.startIndex..., in: out))
             for match in matches.reversed() {
-                guard let range = Range(match.range, in: out) else { continue }
-                // Skip if immediately preceded by `/` (already part of a slash path).
-                if range.lowerBound > out.startIndex, out[out.index(before: range.lowerBound)] == "/" { continue }
-                let surface = String(out[range])
-                let ext = surface.split(separator: ".").last.map { $0.lowercased() } ?? ""
-                let surfaceNorm = normalized(surface)
+                guard let fullRange = Range(match.range, in: out) else { continue }
+                if fullRange.lowerBound > out.startIndex, out[out.index(before: fullRange.lowerBound)] == "/" { continue }
+                let fullSurface = String(out[fullRange])
+                let parts = fullSurface.split(separator: " ").map(String.init)
+                let fileOnly = parts.last ?? fullSurface
+                let fileRange: Range<String.Index>
+                if parts.count == 2 {
+                    let offset = fullSurface.count - fileOnly.count
+                    fileRange = out.index(fullRange.lowerBound, offsetBy: offset)..<fullRange.upperBound
+                } else {
+                    fileRange = fullRange
+                }
 
-                // Try full span first ("formatter test.swift"), then just the last token ("test.swift").
+                // Check exact case-insensitive match on the filename token alone FIRST (never swallow "Open ", "in ", "my ").
+                if let exact = fileTargets.first(where: { $0.lower == fileOnly.lowercased() }) {
+                    if fileOnly != exact.raw { out.replaceSubrange(fileRange, with: exact.raw) }
+                    continue
+                }
+
+                // Only try 2-word fuzzy snap ("formatter test.swift" -> "FormatterTests.swift") when:
+                // (a) the leading word is NOT a prose preposition/verb/determiner, AND
+                // (b) the 2-word span beats the 1-word filename by >= 0.15 similarity!
+                guard parts.count == 2, !pathLeadBlockers.contains(parts[0].lowercased()) else { continue }
+                let ext = fileOnly.split(separator: ".").last.map { $0.lowercased() } ?? ""
+                let fullNorm = normalized(fullSurface)
+                let fileNorm = normalized(fileOnly)
+
                 var bestTarget: PathTarget?
                 var bestScore: Double = 0.80
                 for target in fileTargets where target.ext == ext {
-                    let score = similarity(surfaceNorm, target.norm, scratch: &scratch)
-                    if score >= bestScore {
-                        bestScore = score
+                    let fullScore = similarity(fullNorm, target.norm, scratch: &scratch)
+                    let aloneScore = similarity(fileNorm, target.norm, scratch: &scratch)
+                    if fullScore >= bestScore && fullScore >= aloneScore + 0.15 {
+                        bestScore = fullScore
                         bestTarget = target
                     }
                 }
-                if let best = bestTarget, surface != best.raw {
-                    out.replaceSubrange(range, with: best.raw)
+                if let best = bestTarget, fullSurface != best.raw {
+                    out.replaceSubrange(fullRange, with: best.raw)
                 }
             }
         }
@@ -204,8 +276,8 @@ enum Vocabulary {
                 guard let range = Range(match.range(at: 1), in: text) else { continue }
                 let token = text[range].trimmingCharacters(in: .whitespaces)
                 guard token.count >= 3, token.count <= 40, token.split(separator: " ").count <= 4 else { continue }
-                // Skip single ordinary lowercase English words so normal prose isn't accidentally backticked.
-                if !token.contains(" "), token.allSatisfy(\.isLowercase), isEveryday(token) { continue }
+                // Skip ANY single ordinary English word (including capitalized UI labels like "Save", "Settings").
+                if !token.contains(" "), isEveryday(token) { continue }
                 found.insert(token)
             }
         }
@@ -255,6 +327,8 @@ enum Vocabulary {
                 let span = tokens[index..<(index + length)]
                 // Only words separated by spaces or hyphens belong together.
                 let range = span.first!.lowerBound..<span.last!.upperBound
+                // Never mutate email addresses or URLs (`re727@example.com`).
+                if isInsideEmailOrURL(range, in: text) { continue }
                 let surface = String(text[range])
                 guard length == 1 || surface.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" })
                 else { continue }
@@ -349,8 +423,15 @@ enum Vocabulary {
             )
             return (lower, t)
         })
-        let targets = targetByLower.values.sorted { $0.outranks($1) }
+        let targets = Array(targetByLower.values.sorted { $0.outranks($1) }.prefix(64))
         guard !targets.isEmpty else { return text }
+
+        // Bucket targets by first normalized character so lookup is O(1) instead of O(N^2) on long notes.
+        var byFirst: [UInt8: [Target]] = [:]
+        for t in targets {
+            if let first = t.norm.first { byFirst[first, default: []].append(t) }
+        }
+        let lowerFull = text.lowercased()
 
         var output = ""
         var cursor = text.startIndex
@@ -359,28 +440,53 @@ enum Vocabulary {
 
         while index < tokens.count {
             var replaced = false
-            // Check 2-word spans first ("my Yank" -> "Mayank", "open router" -> "OpenRouter"), then 1-word ("codecs" -> "Codex", "Gemni" -> "Gemini").
+            // Check 2-word spans first ("my Yank" -> "Mayank", "open router" -> "OpenRouter"),
+            // then 1-word non-dictionary typos ("Gemni" -> "Gemini", "Mayan's" -> "Mayank's").
             for length in stride(from: min(2, tokens.count - index), through: 1, by: -1) {
                 let spanRange = tokens[index].lowerBound..<tokens[index + length - 1].upperBound
+                // Never mutate tokens inside an email address or URL (`bryan@example.com`).
+                if isInsideEmailOrURL(spanRange, in: text) { continue }
                 let surface = String(text[spanRange])
                 guard length == 1 || surface.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" }) else { continue }
                 let surfaceLower = surface.lowercased()
                 let surfaceNorm = normalized(surface)
-                guard surfaceNorm.count >= 4 else { continue }
+                guard surfaceNorm.count >= 4, let firstByte = surfaceNorm.first, let bucket = byFirst[firstByte] else { continue }
+
+                // CRITICAL safety rule: NEVER replace a single everyday English word ("apply" -> "Apple",
+                // "strip" -> "Stripe", "rest" -> "Rust", "cloud" -> "Claude", "nation" -> "Notion", "codecs" -> "Codex").
+                let surfaceEveryday = length == 1 && isEveryday(surface)
+                let surfaceIsCap = surface.first?.isUppercase == true
+                if length == 1 && surfaceEveryday && !surfaceIsCap { continue }
 
                 let selfTarget = length == 1 ? targetByLower[surfaceLower] : nil
-
-                // Compute sound key on the concatenated letters so split words ("my Yank" -> "myYank")
-                // share the same medial-vowel/glide behavior as the single word ("Mayank").
                 let joinedSurface = length == 1 ? surface : String(surface.filter { $0.isLetter || $0.isNumber })
                 let spanSound = soundKey(joinedSurface)
                 guard spanSound.count >= 2 else { continue }
 
-                for target in targets {
+                for target in bucket {
                     if surfaceLower == target.lower { continue }
-                    // If the surface token is itself a canonical candidate, only replace it with a strictly higher-ranked one.
                     if let own = selfTarget, !target.outranks(own) { continue }
-                    // Exact letters split into 2 words ("open router" -> "OpenRouter").
+
+                    // Never merge two coordinated/contrasted names ("Brian and Bryan", "Christina and Christine").
+                    if length == 1 && surfaceIsCap {
+                        if lowerFull.contains("\(surfaceLower) and \(target.lower)")
+                            || lowerFull.contains("\(target.lower) and \(surfaceLower)")
+                            || lowerFull.contains("\(surfaceLower) or \(target.lower)")
+                            || lowerFull.contains("\(target.lower) or \(surfaceLower)")
+                        {
+                            continue
+                        }
+                        // Two distinct known names ("Johnathan" & "Jonathan", "Christina" & "Christine", "Stephen" & "Stephan"):
+                        // never overwrite a real everyday/dictionary word unless `surface` is a strict prefix/typo of an
+                        // unusual (non-dictionary) target ("Mayan" -> "Mayank")!
+                        if surfaceEveryday {
+                            let isPrefixTypo = !target.knownWord && target.norm.count == surfaceNorm.count + 1
+                                && target.norm.starts(with: surfaceNorm)
+                            guard isPrefixTypo else { continue }
+                        }
+                    }
+
+                    // 1) Exact letters split into 2 words ("open router" -> "OpenRouter").
                     if length == 2 && surfaceNorm == target.norm {
                         output += text[cursor..<spanRange.lowerBound] + target.term
                         cursor = spanRange.upperBound
@@ -388,31 +494,36 @@ enum Vocabulary {
                         replaced = true
                         break
                     }
-                    let sim = similarity(surfaceNorm, target.norm, scratch: &scratch)
-                    // 1) Exact same sound key + close letters ("my Yank" -> "Mayank", "codecs" -> "Codex", "Gemni" -> "Gemini").
-                    let soundMatch = spanSound.count >= 3 && spanSound == target.sound
-                        && sim >= (length == 2 ? 0.72 : 0.65)
-                        && surfaceNorm.first == target.norm.first
-                    // 2) Single-character drop/edit on a capitalized or non-dictionary proper-noun near-miss ("Mayan" -> "Mayank").
-                    let nearSpellMatch = length == 1
-                        && target.norm.count >= 5
-                        && !target.knownWord
-                        && (surface.first?.isUppercase == true || !isEveryday(surface))
-                        && sim >= 0.82
-                        && surfaceNorm.first == target.norm.first
-                    if soundMatch || nearSpellMatch {
-                        // Guard against swallowing an unrelated everyday pair where one word is already close to target.
-                        if length == 2 {
-                            let parts = surface.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                            if parts.contains(where: { similarity(normalized(String($0)), target.norm, scratch: &scratch) >= 0.8 }) {
-                                continue
+
+                    // 2) Exact same sound key + close letters ("my Yank" -> "Mayank", "Gemni" -> "Gemini").
+                    if spanSound.count >= 3 && spanSound == target.sound {
+                        let minSim = length == 2 ? 0.72 : 0.75
+                        let sim = similarity(surfaceNorm, target.norm, scratch: &scratch)
+                        if sim >= minSim {
+                            if length == 2 {
+                                let parts = surface.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                                if parts.contains(where: { similarity(normalized(String($0)), target.norm, scratch: &scratch) >= 0.8 }) {
+                                    continue
+                                }
                             }
+                            output += text[cursor..<spanRange.lowerBound] + target.term
+                            cursor = spanRange.upperBound
+                            index += length
+                            replaced = true
+                            break
                         }
-                        output += text[cursor..<spanRange.lowerBound] + target.term
-                        cursor = spanRange.upperBound
-                        index += length
-                        replaced = true
-                        break
+                    }
+
+                    // 3) Single-character drop/typo on a non-dictionary proper-noun near-miss ("Mayan" -> "Mayank").
+                    if length == 1 && target.norm.count >= 5 && !target.knownWord && abs(surfaceNorm.count - target.norm.count) <= 1 {
+                        let sim = similarity(surfaceNorm, target.norm, scratch: &scratch)
+                        if sim >= 0.82 {
+                            output += text[cursor..<spanRange.lowerBound] + target.term
+                            cursor = spanRange.upperBound
+                            index += length
+                            replaced = true
+                            break
+                        }
                     }
                 }
                 if replaced { break }
@@ -420,6 +531,23 @@ enum Vocabulary {
             if !replaced { index += 1 }
         }
         return output + text[cursor...]
+    }
+
+    /// True if `range` lies inside an email address (`foo@bar.com`) or URL (`https://...`),
+    /// which must never be mutated by entity/identifier snapping.
+    private static func isInsideEmailOrURL(_ range: Range<String.Index>, in text: String) -> Bool {
+        var start = range.lowerBound
+        while start > text.startIndex {
+            let prev = text.index(before: start)
+            if text[prev].isWhitespace { break }
+            start = prev
+        }
+        var end = range.upperBound
+        while end < text.endIndex && !text[end].isWhitespace {
+            end = text.index(after: end)
+        }
+        let chunk = text[start..<end]
+        return chunk.contains("@") || chunk.contains("://")
     }
 
     /// Whether writing these words as `term` would put a word heard in capitals into lowercase.

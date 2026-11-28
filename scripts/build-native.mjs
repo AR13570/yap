@@ -50,6 +50,13 @@ mkdirSync(path.join(contents, 'Resources'), { recursive: true })
 // Regenerate with `swift scripts/make-icon.swift`.
 cpSync(path.join(native, 'Resources', 'AppIcon.icns'), path.join(contents, 'Resources', 'AppIcon.icns'))
 
+// Bundle the trained 65M int8 Core ML neural formatter inside Yap.app when present so fresh
+// DMG installs ship with full neural formatting out of the box (no external download required).
+const cachedFormatter = path.join(homedir(), 'Library', 'Application Support', 'FluidAudio', 'Models', 'yap-formatter-65m-coreml')
+if (existsSync(path.join(cachedFormatter, 'YapFormatter.mlmodelc')) && existsSync(path.join(cachedFormatter, 'vocab.txt'))) {
+  cpSync(cachedFormatter, path.join(contents, 'Resources', 'yap-formatter-65m-coreml'), { recursive: true })
+}
+
 // FluidAudio's resource bundle is deliberately left out: it only holds a text-to-speech
 // lexicon, which dictation never loads.
 const executable = path.join(contents, 'MacOS', EXECUTABLE)

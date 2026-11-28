@@ -10,8 +10,9 @@ enum Formatter {
         text = retract(text)
         text = spokenPunctuation(text)
         text = lineBreaks(text)
-        text = spokenEmails(text)
         text = fillers.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
+        text = spokenEmails(text)
+        text = spokenCodeNames(text)
         text = fragments(text)
         // "like" goes before the repeats it sat between are looked for: "get a like a response".
         text = fillerLike(text)
@@ -21,7 +22,6 @@ enum Formatter {
         text = cleanDoubleTo(text)
         text = fillerWords(text)
         text = selfCorrections(text)
-        text = spokenCodeNames(text)
         text = slashPaths(text)
         text = canonicalBrands(text)
         text = indefiniteArticles(text)
@@ -106,11 +106,18 @@ enum Formatter {
 
     private static func cleanDoubleTo(_ input: String) -> String {
         var text = input
+        let nonInfinitiveNext: Set<String> = ["the", "a", "an", "my", "your", "our", "their", "this", "that", "these", "those", "him", "her", "me", "us", "them"]
         for match in doubleTo.matches(in: input, range: input.fullRange).reversed() {
             guard let range = Range(match.range, in: text) else { continue }
             let before = text[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
             let prevWord = before.split(whereSeparator: { !$0.isLetter && $0 != "'" }).last.map { $0.lowercased() } ?? ""
-            if legitimateToPredecessors.contains(prevWord) { continue }
+            let after = text[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            let nextWord = after.split(whereSeparator: { !$0.isLetter && $0 != "'" }).first.map { $0.lowercased() } ?? ""
+            // Only keep "to to" when preceded by a prepositional-object verb AND followed by an infinitive verb
+            // ("talking to to rename", "going to to get"), never "going to to the store".
+            if legitimateToPredecessors.contains(prevWord), !nextWord.isEmpty, !nonInfinitiveNext.contains(nextWord) {
+                continue
+            }
             let replacement = text[range].first?.isUppercase == true ? "To" : "to"
             text.replaceSubrange(range, with: replacement)
         }
@@ -118,7 +125,9 @@ enum Formatter {
     }
 
     /// Word-prefix self-repair: "tangent tangential" -> "tangential", "config configuration" -> "configuration".
-    /// Requires the first word to be lowercase, >= 4 chars, and a strict prefix of the next word.
+    /// Requires both words lowercase, `cur` >= 4 chars, strict prefix of `next`, and the remainder not itself
+    /// an inflection or standalone everyday word (so "pass password", "call callbacks", "back backend",
+    /// "read README", "type TypeScript", "time timeout" are never corrupted).
     private static func prefixRepairs(_ input: String) -> String {
         let tokens = word.matches(in: input, range: input.fullRange).compactMap { Range($0.range, in: input) }
         var text = input
@@ -128,10 +137,15 @@ enum Formatter {
             guard cur.count >= 4, next.count >= cur.count + 2,
                 input[tokens[index].upperBound..<tokens[index + 1].lowerBound] == " ",
                 cur.allSatisfy({ $0.isLowercase }),
-                next.lowercased().hasPrefix(cur.lowercased()),
-                // Don't collapse ordinary verb/noun inflections like "work working" or "test tests".
-                !["s", "es", "ed", "er", "ly", "ing"].contains(String(next.lowercased().dropFirst(cur.count)))
+                next.allSatisfy({ $0.isLowercase }),
+                next.hasPrefix(cur)
             else { continue }
+            let suffix = String(next.dropFirst(cur.count))
+            // Skip inflections ("work working", "test tests") and real compound words ("pass password", "time timeout").
+            if ["s", "es", "ed", "er", "ly", "ing", "al", "ic", "ist", "ism"].contains(suffix) { continue }
+            if suffix.count >= 3 && Vocabulary.isEveryday(suffix) { continue }
+            // Also skip if `suffix` minus trailing 's' is a real word ("call callbacks" -> "back").
+            if suffix.hasSuffix("s") && suffix.count >= 4 && Vocabulary.isEveryday(String(suffix.dropLast())) { continue }
             text.removeSubrange(tokens[index].lowerBound..<tokens[index + 1].lowerBound)
         }
         return text
@@ -162,6 +176,11 @@ enum Formatter {
         for index in tokens.indices.reversed() where index + 1 < tokens.count {
             let token = input[tokens[index]]
             guard token.count <= 2, token.allSatisfy({ $0.isLowercase }) else { continue }
+            // Never delete a file extension (`.sh`, `.py`, `.ts`, `.go`) or path/identifier segment (`/a/`, `-x`).
+            if tokens[index].lowerBound > input.startIndex {
+                let prevChar = input[input.index(before: tokens[index].lowerBound)]
+                if "./-_@".contains(prevChar) { continue }
+            }
             let next = input[tokens[index + 1]]
             // Only a space may separate the stub from the word that replaced it.
             guard input[tokens[index].upperBound..<tokens[index + 1].lowerBound] == " ",
@@ -330,7 +349,8 @@ enum Formatter {
     /// "sync and just update the, not sync, I mean just update the" -> "just update the",
     /// and "Keel, I mean Klee, is..." -> "Klee is..." (single-word immediate self-correction).
     private static let notIMean = regex(#"[,;:\s]*\bnot\s+([a-z]{3,20})[,;:\s]+i mean[,;:\s]+"#)
-    private static let wordIMeanWord = regex(#"\b([A-Za-z][A-Za-z0-9'-]{1,24}),\s+i mean,?\s+([A-Za-z][A-Za-z0-9'-]{1,24}),(?=\s)"#)
+    /// Require NO comma after "I mean" so parenthetical filler ("It's fine, I mean, really,") is never mistaken for a correction.
+    private static let wordIMeanWord = regex(#"\b([A-Za-z][A-Za-z0-9'-]{1,24}),\s+i mean\s+([A-Za-z][A-Za-z0-9'-]{1,24}),(?=\s)"#)
 
     private static func selfCorrections(_ input: String) -> String {
         var text = input
@@ -340,23 +360,36 @@ enum Formatter {
         {
             let retractedWord = text[retractedRange].lowercased()
             let before = text[..<fullRange.lowerBound]
-            // Look back within the current clause/sentence (up to ~80 chars) for the retracted word.
-            let sentenceStart = before.lastIndex(where: { ".!?\n".contains($0) }).map { text.index(after: $0) } ?? text.startIndex
-            let window = text[sentenceStart..<fullRange.lowerBound]
+            // Look back within the current clause (capped to 80 chars, stopping at sentence/clause boundaries
+            // so "We use Docker for builds, and GitHub for reviews, not Docker, I mean Podman" never deletes GitHub!).
+            let clauseStart = before.lastIndex(where: { ".!?\n;".contains($0) }).map { text.index(after: $0) } ?? text.startIndex
+            let maxLookbackStart = text.index(fullRange.lowerBound, offsetBy: -80, limitedBy: clauseStart) ?? clauseStart
+            let windowStart = max(clauseStart, maxLookbackStart)
+            let window = text[windowStart..<fullRange.lowerBound]
+            // Do not cross an independent ", and " clause.
+            if window.lowercased().contains(", and ") { break }
             let pattern = "\\b" + NSRegularExpression.escapedPattern(for: retractedWord) + "\\b"
             if let backRegex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
                 let backMatch = backRegex.matches(in: String(window), range: NSRange(location: 0, length: window.utf16.count)).last
             {
                 let cutOffset = backMatch.range.location
-                let cutIndex = text.utf16.index(sentenceStart, offsetBy: cutOffset)
-                // Also swallow a leading "if you can " or "to " only if directly duplicating the start after "I mean".
-                text.replaceSubrange(cutIndex..<fullRange.upperBound, with: "")
+                let cutIndex = text.utf16.index(windowStart, offsetBy: cutOffset)
+                // If the retracted word is directly preceded by "not " ("not slow, not slow, I mean"), include "not ".
+                let prefixBeforeCut = text[windowStart..<cutIndex]
+                if prefixBeforeCut.lowercased().hasSuffix("not ") {
+                    let notStart = text.index(cutIndex, offsetBy: -4)
+                    text.replaceSubrange(notStart..<fullRange.upperBound, with: "")
+                } else {
+                    text.replaceSubrange(cutIndex..<fullRange.upperBound, with: "")
+                }
             } else {
-                // Couldn't find the retracted word earlier; just leave text untouched to stay safe.
+                // Couldn't find the retracted word nearby; leave untouched to stay safe.
                 break
             }
         }
-        // Immediate single-word correction: "Keel, I mean Klee, is..." -> "Klee is..."
+        // Immediate single-word name/term correction: "Keel, I mean Klee, is..." -> "Klee is..."
+        // Only fires when BOTH words are capitalized or phonetically/orthographically close,
+        // and preserves `second`'s own capitalization unless at sentence start.
         for match in wordIMeanWord.matches(in: text, range: text.fullRange).reversed() {
             guard let fullRange = Range(match.range, in: text),
                 let firstRange = Range(match.range(at: 1), in: text),
@@ -364,10 +397,15 @@ enum Formatter {
             else { continue }
             let first = String(text[firstRange])
             let second = String(text[secondRange])
-            // Skip ordinary clause starters like "Yeah, I mean well," or "No, I mean really,"
-            let nonCorrections: Set<String> = ["yeah", "yes", "no", "well", "okay", "ok", "so", "but", "and", "like", "actually", "honestly"]
+            let nonCorrections: Set<String> = ["yeah", "yes", "no", "well", "okay", "ok", "so", "but", "and", "like", "actually", "honestly", "really", "seriously", "mostly", "privately"]
             if nonCorrections.contains(first.lowercased()) || nonCorrections.contains(second.lowercased()) { continue }
-            let replacement = first.first?.isUppercase == true ? capitalizedFirst(second) : second
+            let bothCapitalized = first.first?.isUppercase == true && second.first?.isUppercase == true
+            let closeSpelling = Vocabulary.similarity(Array(first.lowercased().utf8), Array(second.lowercased().utf8)) >= 0.50
+                || Vocabulary.soundKey(first) == Vocabulary.soundKey(second)
+            guard bothCapitalized || closeSpelling else { continue }
+            let atSentenceStart = fullRange.lowerBound == text.startIndex
+                || text[..<fullRange.lowerBound].trimmingCharacters(in: .whitespaces).last.map { ".!?\n".contains($0) } == true
+            let replacement = atSentenceStart ? capitalizedFirst(second) : second
             text.replaceSubrange(fullRange, with: replacement)
         }
         return text
@@ -376,28 +414,40 @@ enum Formatter {
     // MARK: - Spoken email addresses
 
     private static let emailTLDs = "com|org|net|io|ai|app|dev|co|me|how|edu|gov|in|uk|so|gg|xyz|sh|tech|email|ca|de|fr|au"
+    private static let webmailDomains: Set<String> = [
+        "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+        "yahoo.com", "icloud.com", "me.com", "proton.me", "protonmail.com", "hey.com", "fastmail.com",
+    ]
+    private static let explicitEmailCueWords: Set<String> = [
+        "email", "mail", "address", "cc", "bcc", "mailto", "contact",
+    ]
+    /// Never allow whitespace after a literal `.` in domains so two sentences
+    /// ("Let's meet at five. So I can show you.", "We started at 9. In the morning...") can NEVER form an email!
     private static let spokenEmailRegex = regex(
-        #"(?:^|(?<=[\s(\["':,]))([A-Za-z0-9._+-]+(?:\s+(?:(?:dot|underscore|dash|hyphen|plus)\s+)?[A-Za-z0-9._+-]+){0,5})\s+(?:at|@)\s+([A-Za-z0-9-]+(?:\s*(?:\.|dot)\s*[A-Za-z0-9-]+)*\s*(?:\.|dot)\s*(?:"# + emailTLDs + #"))\b"#)
+        #"(?:^|(?<=[ \t(\["':,]))([A-Za-z0-9._+-]+(?:[ \t]+(?:(?:dot|underscore|dash|hyphen|plus)[ \t]+)?[A-Za-z0-9._+-]+){0,5})[ \t]+(at|@)[ \t]+([A-Za-z0-9-]+(?:(?:\.(?!\s)|[ \t]+\bdot\b[ \t]+)[A-Za-z0-9-]+)*(?:\.(?!\s)|[ \t]+\bdot\b[ \t]+)(?:"# + emailTLDs + #"))\b"#)
     private static let emailBoundaryWords: Set<String> = [
-        "my", "your", "his", "her", "their", "our", "the", "a", "an", "is", "was", "are", "be",
+        "my", "your", "his", "her", "their", "our", "the", "a", "an", "is", "was", "are", "be", "am", "i", "i'm", "we", "we're", "you", "you're", "they", "they're",
         "email", "address", "mail", "to", "from", "for", "of", "on", "in", "at", "with", "by",
-        "send", "sent", "contact", "reach", "use", "using", "try", "check", "add", "cc", "bcc",
+        "send", "sent", "contact", "reach", "use", "using", "try", "check", "checking", "add", "cc", "bcc",
         "reply", "and", "or", "it", "it's", "that", "this", "here", "me", "him", "them", "like",
+        "find", "see", "visit", "read", "hosted", "available", "live", "docs", "documentation",
+        "shop", "buy", "order", "browse", "look", "looking", "meet", "meeting", "work", "works", "working",
+        "team", "office", "headquarters", "people", "folks", "everyone", "someone", "anyone", "stay", "go", "going", "come", "coming",
     ]
 
     /// Assembles spoken email addresses:
     /// "Raj.fps 2000 at gmail.com." -> "raj.fps2000@gmail.com"
     /// "My email is john dot doe at company dot io." -> "My email is john.doe@company.io."
+    /// Does NOT turn ordinary prose ("I am at apple.com", "shop at amazon.com", "team at Linear dot app") into an email.
     private static func spokenEmails(_ input: String) -> String {
         var text = input
         for match in spokenEmailRegex.matches(in: text, range: text.fullRange).reversed() {
             guard let fullRange = Range(match.range, in: text),
                 let localRange = Range(match.range(at: 1), in: text),
-                let domainRange = Range(match.range(at: 2), in: text)
+                let atRange = Range(match.range(at: 2), in: text),
+                let domainRange = Range(match.range(at: 3), in: text)
             else { continue }
 
-            // Walk backwards through the captured local-part tokens so we don't swallow prose before the email
-            // (e.g., "My email is raj dot fps 2000" -> prefix "My email is ", local "raj dot fps 2000").
             let rawLocal = String(text[localRange])
             let rawParts = rawLocal.split(separator: " ").map(String.init)
             var keepFrom = rawParts.count
@@ -407,7 +457,6 @@ enum Formatter {
                 let lower = tok.lowercased()
                 let isJoiner = ["dot", "underscore", "dash", "hyphen", "plus"].contains(lower)
                 if isJoiner {
-                    // Only keep a joiner if there's a valid local-part token before it.
                     if idx > 0 && !emailBoundaryWords.contains(rawParts[idx - 1].lowercased()) {
                         keepFrom = idx
                         idx -= 1
@@ -416,9 +465,6 @@ enum Formatter {
                     break
                 }
                 if emailBoundaryWords.contains(lower) { break }
-                // Once we already have a local token (like "2000"), only continue absorbing earlier tokens
-                // if the earlier token is joined by dot/underscore/dash, already contains '.', '_', '-',
-                // or is a short handle/name piece right before digits/letters (max 3 pieces).
                 if keepFrom < rawParts.count {
                     let nextIsJoiner = ["dot", "underscore", "dash", "hyphen", "plus"].contains(rawParts[keepFrom].lowercased())
                     let nextIsDigits = rawParts[keepFrom].allSatisfy(\.isNumber)
@@ -443,17 +489,37 @@ enum Formatter {
                 case "dash", "hyphen": local += "-"
                 case "plus": local += "+"
                 default:
-                    // Strip stray trailing period on an intermediate token ("Raj.fps." before "2000").
                     let cleaned = (i < localParts.count - 1 && part.hasSuffix(".")) ? String(part.dropLast()) : part
                     local += cleaned.lowercased()
                 }
                 i += 1
             }
-            guard !local.isEmpty, local.first != ".", local.last != "." else { continue }
+            guard !local.isEmpty, local.first != ".", local.last != ".", !local.contains("..") else { continue }
 
+            // Replace ONLY `.` or standalone word `dot` as domain label separators (never inside `dotfiles` or `godot`!).
             let domain = String(text[domainRange])
-                .replacingOccurrences(of: #"\s*(?:\.|dot)\s*"#, with: ".", options: [.regularExpression, .caseInsensitive])
+                .replacingOccurrences(of: #"\s*\.\s*|\s+\bdot\b\s+"#, with: ".", options: [.regularExpression, .caseInsensitive])
                 .lowercased()
+            guard !domain.hasPrefix("."), !domain.hasSuffix("."), !domain.contains("..") else { continue }
+
+            // Require clear email evidence when "at" (not "@") is used so prose like
+            // "I am at apple.com", "meet Sarah at google.com", "shop at amazon.com" is NEVER turned into an email.
+            let isExplicitAt = text[atRange] == "@"
+            let hasLocalStructure = localParts.count > 1 || local.contains(".") || local.contains("_")
+                || local.contains("-") || local.contains("+") || local.contains(where: \.isNumber)
+            let isWebmail = webmailDomains.contains(domain)
+            let isStandalone = prefixWords.isEmpty && fullRange.lowerBound == text.startIndex
+                && text[fullRange.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: ".!?, \n")).isEmpty
+            // Look back up to 5 words for an explicit email cue ("email", "mail", "address", "cc", "bcc", "send ... to").
+            let contextBefore = (text[..<fullRange.lowerBound] + " " + prefixWords)
+                .split(whereSeparator: { !$0.isLetter })
+                .suffix(5)
+                .map { $0.lowercased() }
+            let hasExplicitCue = contextBefore.contains(where: { explicitEmailCueWords.contains($0) })
+            let isSingleLetterSendTo = local.count == 1 && local.first?.isLetter == true
+                && contextBefore.contains("to")
+                && (contextBefore.contains("send") || contextBefore.contains("write") || contextBefore.contains("reply"))
+            guard isExplicitAt || hasLocalStructure || isWebmail || isStandalone || hasExplicitCue || isSingleLetterSendTo else { continue }
 
             let email = "\(local)@\(domain)"
             let replacement = prefixWords.isEmpty ? email : "\(prefixWords) \(email)"
@@ -474,25 +540,25 @@ enum Formatter {
     // MARK: - Canonical split tech brand names
 
     private static let brandPatterns: [(NSRegularExpression, String)] = [
-        (regex(#"\bopen\s+ai\b"#), "OpenAI"),
-        (regex(#"\bopen\s+router\b"#), "OpenRouter"),
-        (regex(#"\bgit\s+hub\b"#), "GitHub"),
-        (regex(#"\bgit\s+lab\b"#), "GitLab"),
-        (regex(#"\bchat\s+gpt\b"#), "ChatGPT"),
-        (regex(#"\btype\s+script\b"#), "TypeScript"),
-        (regex(#"\bjava\s+script\b"#), "JavaScript"),
-        (regex(#"\byou\s+tube\b"#), "YouTube"),
-        (regex(#"\bwhats\s+app\b"#), "WhatsApp"),
-        (regex(#"\blinked\s+in\b"#), "LinkedIn"),
-        (regex(#"\bmac\s+os\b"#), "macOS"),
-        (regex(#"\bfast\s+api\b"#), "FastAPI"),
-        (regex(#"\bcloud\s+flare\b"#), "Cloudflare"),
-        (regex(#"\bpost\s+hog\b"#), "PostHog"),
-        (regex(#"\blang\s+chain\b"#), "LangChain"),
-        (regex(#"\btan\s+stack\b"#), "TanStack"),
-        (regex(#"\bsupa\s+base\b"#), "Supabase"),
-        (regex(#"\bnext\s+js\b"#), "Next.js"),
-        (regex(#"\bnode\s+js\b"#), "Node.js"),
+        (regex(#"\bopen[ \t]+ai\b(?!\s+(?:conference|conferences|session|sessions|meeting|meetings|event|events|tab|tabs|window|windows|file|files|doc|docs|panel|panels|models?)\b)"#), "OpenAI"),
+        (regex(#"\bopen[ \t]+router\b(?!\s+(?:config|settings|page|tab|port|ports|admin)\b)"#), "OpenRouter"),
+        (regex(#"\bgit[ \t]+hub\b"#), "GitHub"),
+        (regex(#"\bgit[ \t]+lab\b"#), "GitLab"),
+        (regex(#"\bchat[ \t]+gpt\b"#), "ChatGPT"),
+        (regex(#"\btype[ \t]+script\b"#), "TypeScript"),
+        (regex(#"\bjava[ \t]+script\b"#), "JavaScript"),
+        (regex(#"\byou[ \t]+tube\b"#), "YouTube"),
+        (regex(#"\bwhats[ \t]+app\b"#), "WhatsApp"),
+        (regex(#"(?<!\b(?:i|we|they|he|she|it|is|was|are|were|been|being|get|gets|got)[ \t])\blinked[ \t]+in\b(?![ \t]+(?:the|a|an|this|that|my|our|your|his|her|their|to|with|from|here|there)\b)"#), "LinkedIn"),
+        (regex(#"\bmac[ \t]+os\b"#), "macOS"),
+        (regex(#"(?<!\b(?:a|very|super|really|pretty|more|too)[ \t])\bfast[ \t]+api\b"#), "FastAPI"),
+        (regex(#"\bcloud[ \t]+flare\b"#), "Cloudflare"),
+        (regex(#"\bpost[ \t]+hog\b"#), "PostHog"),
+        (regex(#"\blang[ \t]+chain\b"#), "LangChain"),
+        (regex(#"\btan[ \t]+stack\b"#), "TanStack"),
+        (regex(#"\bsupa[ \t]+base\b"#), "Supabase"),
+        (regex(#"\bnext[ \t]+js\b"#), "Next.js"),
+        (regex(#"\bnode[ \t]+js\b"#), "Node.js"),
     ]
 
     private static func canonicalBrands(_ input: String) -> String {
@@ -508,7 +574,7 @@ enum Formatter {
     /// "Test slash yap-helper test slash formatter test.swift" -> "Test/yap-helper test/formatter test.swift"
     /// "src slash components slash Button.tsx" -> "src/components/Button.tsx"
     private static let spokenSlash = regex(
-        #"\bslash\s+([A-Za-z][A-Za-z0-9_-]{1,24})(?=\s+(?:page|route|endpoint|path|tab|screen|view|link|url|api|docs|settings|dashboard|landing)\b)"#)
+        #"(?<!\b(?:to|will|would|should|can|could|must|we|they|you|i)[ \t])\bslash[ \t]+([A-Za-z][A-Za-z0-9_-]{1,24})(?=[ \t]+(?:page|route|endpoint|path|tab|screen|view|link|url|api|docs|settings|dashboard|landing)\b)"#)
     private static let spokenMultiSlash = regex(
         #"\b([A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)?(?:\s+slash\s+[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)?){2,})\b"#)
     private static let spokenFileSlash = regex(
@@ -519,16 +585,21 @@ enum Formatter {
 
     private static func slashPaths(_ input: String) -> String {
         var text = input
+        let proseSlashBlockers: Set<String> = [
+            "we", "to", "they", "you", "i", "will", "should", "can", "could", "must", "and", "or",
+            "the", "a", "an", "of", "for", "with", "costs", "prices", "budgets", "rates", "fees", "taxes", "jobs",
+        ]
         // 1) Multi-segment spoken paths (2+ "slash" words) and directory/file paths.
         for pattern in [spokenMultiSlash, spokenFileSlash, spokenDirSlash] {
             for match in pattern.matches(in: text, range: text.fullRange).reversed() {
                 guard let whole = Range(match.range(at: 1), in: text) else { continue }
                 let span = String(text[whole])
-                // Never collapse ordinary prose like "and slash" or "we slash costs".
-                let firstWord = span.split(separator: " ").first.map { $0.lowercased() } ?? ""
-                if ["we", "to", "they", "you", "i", "will", "should", "can", "could", "must", "and", "or"].contains(firstWord) {
-                    continue
+                let segs = span.components(separatedBy: " slash ")
+                // Reject prose ("cut costs and slash prices and slash budgets") where segments contain prose verbs/conjunctions.
+                let hasProseBlocker = segs.contains { seg in
+                    seg.split(separator: " ").contains { proseSlashBlockers.contains($0.lowercased()) }
                 }
+                if hasProseBlocker { continue }
                 let collapsed = slashWord.stringByReplacingMatches(in: span, range: span.fullRange, withTemplate: "/")
                 text.replaceSubrange(whole, with: collapsed)
             }
@@ -541,10 +612,14 @@ enum Formatter {
         return text
     }
 
-    /// "a external" -> "an external", "a opt-in" -> "an opt-in". Skips words pronounced with /j/ or /w/ ("a user", "a one").
-    private static let aBeforeVowel = regex(#"\b(a)\s+([aeiou][a-z-]{2,})\b"#)
-    private static let consonantSoundPrefixes = ["uni", "use", "usu", "uti", "uro", "eur", "one", "onc", "oui"]
-    private static let consonantSoundWords: Set<String> = ["ui", "ux", "url", "urls", "utc", "uuid"]
+    /// "a external" -> "an external", "a opt-in" -> "an opt-in". Skips words pronounced with /j/ or /w/ ("a user", "a USB"),
+    /// and NEVER converts mid-sentence capital labels ("Track A and Track B", "Model A outperformed").
+    private static let aBeforeVowel = regex(#"\b(a|A)[ \t]+([aeiouAEIOU][a-zA-Z-]{2,})\b"#, caseSensitive: true)
+    private static let consonantSoundPrefixes = ["uni", "use", "usu", "uti", "uro", "eur", "one", "onc", "oui", "ubiq", "u-turn", "uturn"]
+    private static let consonantSoundWords: Set<String> = ["ui", "ux", "url", "urls", "utc", "uuid", "usb", "uri", "udp", "uk"]
+    private static let letterLabelBeforeA: Set<String> = [
+        "vitamin", "grade", "plan", "type", "option", "part", "section", "group", "class", "level", "tier", "appendix", "model", "track",
+    ]
 
     private static func indefiniteArticles(_ input: String) -> String {
         var text = input
@@ -552,11 +627,20 @@ enum Formatter {
             guard let aRange = Range(match.range(at: 1), in: text),
                 let nextRange = Range(match.range(at: 2), in: text)
             else { continue }
+            let isUpperA = text[aRange] == "A"
+            let beforeTrimmed = text[..<aRange.lowerBound].trimmingCharacters(in: .whitespaces)
+            // Capital "A" is only an indefinite article at sentence start ("A external..." -> "An external..."),
+            // never mid-sentence labels like "Track A and Track B" or "Model A outperformed".
+            if isUpperA && !beforeTrimmed.isEmpty && !beforeTrimmed.last.map({ ".!?\n".contains($0) })! {
+                continue
+            }
+            let prevWord = text[..<aRange.lowerBound].split(whereSeparator: { !$0.isLetter }).last.map { $0.lowercased() } ?? ""
+            if letterLabelBeforeA.contains(prevWord) { continue }
             let nextLower = text[nextRange].lowercased()
             if consonantSoundWords.contains(nextLower) || consonantSoundPrefixes.contains(where: { nextLower.hasPrefix($0) }) {
                 continue
             }
-            let replacement = text[aRange] == "A" ? "An" : "an"
+            let replacement = isUpperA ? "An" : "an"
             text.replaceSubrange(aRange, with: replacement)
         }
         return text
@@ -567,7 +651,7 @@ enum Formatter {
     private static let acronymToken = regex(#"\b[A-Z]{3,6}\b"#, caseSensitive: true)
     private static let commonAcronyms: Set<String> = [
         "API", "APP", "ARN", "AWS", "CLI", "CPU", "CSS", "CSV", "DNS", "DOM", "ENV", "EOF", "FAQ", "FPS",
-        "GCP", "GIF", "GIT", "GPU", "GUI", "HTML", "HTTP", "HTTPS", "IDE", "IOS", "JPG", "JSON", "JWT",
+        "GCP", "GDP", "GDPR", "GIF", "GIT", "GPU", "GUI", "HTML", "HTTP", "HTTPS", "IDE", "IOS", "JPG", "JSON", "JWT",
         "K8S", "LLM", "LOG", "MAC", "MCP", "MD5", "MIME", "MVP", "NPM", "OTP", "PDF", "PHP", "PID", "PNG",
         "POC", "PR", "RAM", "REST", "RGB", "RSS", "SDK", "SEO", "SHA", "SLA", "SMS", "SQL", "SSH", "SSL",
         "SSO", "SVG", "TCP", "TLS", "TTL", "TXT", "UDP", "UI", "UID", "URI", "URL", "USB", "UTC", "UUID",
@@ -586,9 +670,18 @@ enum Formatter {
         }
         guard counts.count >= 2 else { return input }
 
+        let lowerInput = input.lowercased()
         var remap: [String: String] = [:]
         for candidate in seenOrder where !commonAcronyms.contains(candidate) {
             for target in seenOrder where target != candidate && target.count > candidate.count && target.count <= candidate.count + 1 {
+                // Never merge two acronyms explicitly contrasted ("X and Y", "X or Y", "X vs Y").
+                let cL = candidate.lowercased(), tL = target.lowercased()
+                if lowerInput.contains("\(cL) and \(tL)") || lowerInput.contains("\(tL) and \(cL)")
+                    || lowerInput.contains("\(cL) or \(tL)") || lowerInput.contains("\(tL) or \(cL)")
+                    || lowerInput.contains("\(cL) vs \(tL)") || lowerInput.contains("\(tL) vs \(cL)")
+                {
+                    continue
+                }
                 if isOneEditAway(candidate, target) && candidate.first == target.first {
                     remap[candidate] = target
                     break
@@ -706,17 +799,16 @@ enum Formatter {
     }
 
     private static let cardinal =
-        #"(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -](?:one|two|three|four|five|six|seven|eight|nine))?"#
-        + #"|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|(?:a |one )?hundred)"#
+        #"(?:(?:a|one|two|three|four|five|six|seven|eight|nine)\s+hundred(?:\s+(?:and\s+)?(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -](?:one|two|three|four|five|six|seven|eight|nine))?|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|one|two|three|four|five|six|seven|eight|nine))?"#
+        + #"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -](?:one|two|three|four|five|six|seven|eight|nine))?"#
+        + #"|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|hundred)"#
     private static let units =
         #"(?:seconds?|minutes?|mins?|hours?|days?|weeks?|months?|years?|ms|kb|mb|gb|tb|px|percent|dollars?|bucks)"#
-    /// A number of ten or more before a unit: "thirty-five minutes", "sixty four MB".
+    /// A number of ten or more before a unit: "thirty-five minutes", "sixty four MB", "five hundred dollars".
     private static let measured = regex(#"\b("# + cardinal + #")([ -])("# + units + #")\b"#)
 
     /// Measurements are written in digits: "thirty-five minutes" → "35 minutes", "twenty
-    /// dollars" → "$20", "hundred percent" → "100%". Parakeet writes most numbers as digits
-    /// already; this covers the ones it spells out. Numbers below ten stay words ("two days"),
-    /// as does any number that is not measuring something ("twenty eight pears").
+    /// dollars" → "$20", "five hundred dollars" → "$500", "hundred percent" → "100%".
     private static func quantities(_ input: String) -> String {
         var text = input
         for match in measured.matches(in: input, range: input.fullRange).reversed() {
@@ -733,11 +825,39 @@ enum Formatter {
     }
 
     private static func cardinalValue(_ words: String) -> Int? {
-        let parts = words.lowercased().split(whereSeparator: { $0 == " " || $0 == "-" }).map(String.init)
-        if parts.last == "hundred" { return 100 }
-        if parts.count == 2, let tens = tensWords[parts[0]], let unit = digitWords[parts[1]] { return tens * 10 + unit }
+        let parts = words.lowercased()
+            .split(whereSeparator: { $0 == " " || $0 == "-" })
+            .map(String.init)
+            .filter { $0 != "and" }
+        guard !parts.isEmpty else { return nil }
+        if let hIdx = parts.firstIndex(of: "hundred") {
+            let mult: Int
+            if hIdx == 0 {
+                mult = 1
+            } else if hIdx == 1 {
+                if parts[0] == "a" { mult = 1 }
+                else if let d = digitWords[parts[0]], d > 0 { mult = d }
+                else { return nil }
+            } else {
+                return nil
+            }
+            var total = mult * 100
+            let tail = Array(parts[(hIdx + 1)...])
+            if !tail.isEmpty {
+                guard let tailVal = smallCardinal(tail) else { return nil }
+                total += tailVal
+            }
+            return total
+        }
+        return smallCardinal(parts)
+    }
+
+    private static func smallCardinal(_ parts: [String]) -> Int? {
+        if parts.count == 2, let tens = tensWords[parts[0]], let unit = digitWords[parts[1]], unit > 0 {
+            return tens * 10 + unit
+        }
         guard parts.count == 1 else { return nil }
-        return teenWords[parts[0]] ?? tensWords[parts[0]].map { $0 * 10 }
+        return teenWords[parts[0]] ?? tensWords[parts[0]].map { $0 * 10 } ?? digitWords[parts[0]]
     }
 
     // MARK: - Lists
@@ -905,7 +1025,7 @@ enum Formatter {
         (regex(#"[ \t]+"#), " "),
         (regex(#" *\n *"#), "\n"),
         (regex(#"\n{3,}"#), "\n\n"),
-        (regex(#"(?m)^[,;:.]+ *"#), ""),
+        (regex(#"(?m)^(?:[,;:]+|\.(?![A-Za-z_./])) *"#), ""),
         (regex(#" +([,;:!?]|\.(?![A-Za-z_]))"#), "$1"),
         (regex(#",(?: *,)+"#), ","),
         (regex(#"[,;:]([.!?])"#), "$1"),
@@ -933,7 +1053,7 @@ enum Formatter {
     // MARK: - Spoken code names & Markdown inline code
 
     private static let spokenDotfiles = regex(
-        #"\bdot\s+(env(?:\.(?:local|example|prod|production|dev|development|test))?|env\s+(?:local|example)|gitignore|gitattributes|gitmodules|git|zshrc|bashrc|profile|npmrc|nvmrc|eslintrc(?:\.(?:json|js|cjs))?|prettierrc(?:\.(?:json|js))?|dockerignore|editorconfig|vscode|cursor|github|config|claude|DS_Store)\b"#)
+        #"\bdot\s+(env\s+(?:local|example|prod|production|dev|development|test)|env(?:\.(?:local|example|prod|production|dev|development|test))?|gitignore|gitattributes|gitmodules|git|zshrc|bashrc|profile|npmrc|nvmrc|eslintrc(?:\.(?:json|js|cjs))?|prettierrc(?:\.(?:json|js))?|dockerignore|editorconfig|vscode|cursor|github|config|claude|DS_Store)\b"#)
 
     private static let spokenFileExtension = regex(
         #"\b([A-Za-z][A-Za-z0-9_-]{1,32})\s+dot\s+(swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|plist|dmg|mlmodelc|mlpackage|gguf|wav|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock)\b"#)
@@ -1119,7 +1239,13 @@ enum Formatter {
     ]
     private static let multiDotCodeRegex = regex(#"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){2,}(?:\(\))?$"#, caseSensitive: true)
 
+    /// Brand/framework names ending in `.js` that are prose brands, not code files to backtick.
+    private static let jsFrameworkBrands: Set<String> = [
+        "next.js", "node.js", "vue.js", "nuxt.js", "react.js", "three.js", "express.js", "nest.js", "bun.js", "deno.js",
+    ]
+
     private static func isInlineCodeToken(_ core: String, screenCodeTokens: Set<String>) -> Bool {
+        if jsFrameworkBrands.contains(core.lowercased()) { return false }
         if specialCodeFiles.contains(core) { return true }
         if screenCodeTokens.contains(core) { return true }
         let range = core.fullRange
@@ -1135,7 +1261,8 @@ enum Formatter {
         if funcCallRegex.firstMatch(in: core, range: range) != nil { return true }
         if multiDotCodeRegex.firstMatch(in: core, range: range) != nil {
             let parts = core.split(separator: ".")
-            if let last = parts.last, !domainTLDs.contains(last.lowercased()) {
+            // Reject abbreviations with single-letter segments ("U.S.A.", "e.g.", "i.e.").
+            if parts.allSatisfy({ $0.count >= 2 }), let last = parts.last, !domainTLDs.contains(last.lowercased()) {
                 return true
             }
         }

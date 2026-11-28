@@ -273,29 +273,77 @@ final class FormatterTests: XCTestCase {
         // Brand names, URLs, domains, emails, and decimals stay plain text (no stray backticks).
         let plain = "Use macOS, iPhone, iMessage, fal.ai, linear.app, r@raj.how, https://github.com/xrehpicx/yap, and Sol 6.2."
         XCTAssertEqual(Formatter.formatInlineCode(plain), plain)
-        // App gating: T3 Code & Cursor get inline code; iMessage & WhatsApp stay plain text.
+        // App gating: T3 Code, Claude, Slack, Linear get inline code; shells, editors, browsers, iMessage, WhatsApp stay plain text.
         XCTAssertTrue(ScreenContext.supportsInlineCode(bundleIdentifier: "com.t3tools.t3code"))
-        XCTAssertTrue(ScreenContext.supportsInlineCode(bundleIdentifier: "com.microsoft.VSCode"))
+        XCTAssertTrue(ScreenContext.supportsInlineCode(bundleIdentifier: "com.tinyspeck.slackmacgap"))
+        XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "com.apple.Terminal"))
+        XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "com.mitchellh.ghostty"))
+        XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "com.microsoft.VSCode"))
+        XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "com.google.Chrome"))
         XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "com.apple.MobileSMS"))
         XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "net.whatsapp.WhatsApp"))
-        // Arbitrary dotted names/typos must NOT be backticked.
+        // Arbitrary dotted names, abbreviations, and framework brands must NOT be backticked.
         XCTAssertEqual(Formatter.formatInlineCode("Raj.fps"), "Raj.fps")
+        XCTAssertEqual(Formatter.formatInlineCode("U.S.A. uses Next.js and Node.js."), "U.S.A. uses Next.js and Node.js.")
     }
 
     func testSpokenEmailsAndSelfCorrectionAndBrands() {
         assertFormats("Raj.fps 2000 at gmail.com.", "raj.fps2000@gmail.com")
         assertFormats("My email is raj dot fps 2000 at gmail dot com.", "My email is raj.fps2000@gmail.com.")
         assertFormats("Send it to r at raj dot how.", "Send it to r@raj.how.")
+        assertFormats("Email alice at dotfiles dot com.", "Email alice@dotfiles.com.")
+        assertFormats("Email alice at godot dot org.", "Email alice@godot.org.")
         assertFormats("Keel, I mean Klee, is presenting a form button.", "Klee is presenting a form button.")
         assertFormats("Switch from Open router to Open AI and Git hub.", "Switch from OpenRouter to OpenAI and GitHub.")
-        // Ordinary "at" sentences stay untouched.
-        assertFormats("Meet me at 2000 tomorrow.", "Meet me at 2000 tomorrow.")
+        assertFormats("The cap is five hundred dollars. It took two hundred seconds.", "The cap is $500. It took 200 seconds.")
+        assertFormats("Dot gitignore", ".gitignore")
+        assertFormats("Use dot env local for testing.", "Use .env.local for testing.")
+        assertFormats("README dot md and setup dot sh", "README.md and setup.sh")
+        assertFormats("I am going to to the store.", "I am going to the store.")
+        // Two-sentence "at five. So ..." must NOT become "meet@five.so" (opening "So" drops normally).
+        assertFormats("Let's meet at five. So I can show you.", "Let's meet at five. I can show you.")
+        // Adversarial no-op corpus: ordinary prose that MUST stay untouched!
+        for unchanged in [
+            "Meet me at 2000 tomorrow.",
+            "We started at 9. In the morning we shipped.",
+            "Look at that. How does it work?",
+            "You can find documentation at example dot com.",
+            "I am at apple.com right now.",
+            "You can shop at amazon.com.",
+            "The team at Linear dot app is great.",
+            "../config.json",
+            "src/Deploy/Run.sh now.",
+            "It's fine, I mean, really, it's fine.",
+            "Call John, I mean, tomorrow, not today.",
+            "Let me know, I mean privately, if that happens.",
+            "We use Docker for builds, and GitHub for reviews, not Docker, I mean Podman for builds.",
+            "The files are linked in the ticket.",
+            "We need a fast API for search.",
+            "I'm going to open AI conferences.",
+            "We should cut costs and slash prices and slash budgets.",
+            "We should slash user settings.",
+            "Track A and Track B are ready.",
+            "Model A outperformed Model B.",
+            "Check vitamin a intake and a USB drive.",
+            "GDP and GDPR are different.",
+            "We pass password hashes and call callbacks.",
+            "Please read README when you type TypeScript.",
+            "Push back backend changes before timeout.",
+        ] {
+            assertFormats(unchanged, unchanged)
+        }
     }
 
     func testSpokenFilePathsSnapToScreenAndBacktick() {
         let screen = ScreenVocabulary(
-            texts: ["yap/native/Tests/yap-helper-tests/FormatterTests.swift"],
-            always: [],
+            texts: [
+                "yap/native/Tests/yap-helper-tests/FormatterTests.swift",
+                "DisfluencyCleaner.swift",
+                "Transcriber.swift",
+                "src/Routes.ts",
+                "https://docs.example.com/doc/install.md",
+            ],
+            always: ["RE-727"],
             supportsInlineCode: true)
         XCTAssertEqual(
             Dictation.text(
@@ -312,6 +360,19 @@ final class FormatterTests: XCTestCase {
                 from: "Raj.fps 2000 at gmail.com.",
                 format: true, useFDT: false, screen: screen),
             "raj.fps2000@gmail.com")
+        // Never eat action/preposition words before exact paths, never overwrite distinct valid paths, never mutate emails.
+        XCTAssertEqual(
+            Dictation.text(from: "Open DisfluencyCleaner.swift", format: true, useFDT: false, screen: screen),
+            "Open `DisfluencyCleaner.swift`")
+        XCTAssertEqual(
+            Dictation.text(from: "Fix the bug in Transcriber.swift", format: true, useFDT: false, screen: screen),
+            "Fix the bug in `Transcriber.swift`")
+        XCTAssertEqual(
+            Dictation.text(from: "Open src/Router.ts now.", format: true, useFDT: false, screen: screen),
+            "Open `src/Router.ts` now.")
+        XCTAssertEqual(
+            Dictation.text(from: "Send to re727@example.com.", format: true, useFDT: false, screen: screen),
+            "Send to re727@example.com.")
     }
 
     func testIsFastEnoughToIgnore() {

@@ -7,6 +7,11 @@ import Foundation
 /// - Falls back to `fdt-disfluency-66m-v5-coreml/FDTDisfluency.mlmodelc` (deletion-only).
 /// Runs in ~10-20 ms on Apple Silicon with closed-set token tags only (zero hallucination possible).
 final class DisfluencyCleaner: @unchecked Sendable {
+    /// Prefer bundled `Contents/Resources/yap-formatter-65m-coreml` inside Yap.app so fresh DMG installs
+    /// ship with YapFormatter-65M-v3.1 out of the box; fall back to user cache directories.
+    static var bundledJointDirectory: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("yap-formatter-65m-coreml", isDirectory: true)
+    }
     static let jointDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/FluidAudio/Models/yap-formatter-65m-coreml", isDirectory: true)
     static let defaultDirectory = FileManager.default.homeDirectoryForCurrentUser
@@ -58,10 +63,23 @@ final class DisfluencyCleaner: @unchecked Sendable {
         hasJointModel || hasFDTModel
     }
 
-    private var hasJointModel: Bool {
-        let dir = Self.jointDirectory
-        return FileManager.default.fileExists(atPath: dir.appendingPathComponent("YapFormatter.mlmodelc").path)
+    private static func hasValidJointModel(in dir: URL) -> Bool {
+        FileManager.default.fileExists(atPath: dir.appendingPathComponent("YapFormatter.mlmodelc").path)
             && FileManager.default.fileExists(atPath: dir.appendingPathComponent("vocab.txt").path)
+    }
+
+    private var activeJointDirectory: URL? {
+        if let bundled = Self.bundledJointDirectory, Self.hasValidJointModel(in: bundled) {
+            return bundled
+        }
+        if Self.hasValidJointModel(in: Self.jointDirectory) {
+            return Self.jointDirectory
+        }
+        return nil
+    }
+
+    private var hasJointModel: Bool {
+        activeJointDirectory != nil
     }
 
     private var hasFDTModel: Bool {
@@ -108,69 +126,64 @@ final class DisfluencyCleaner: @unchecked Sendable {
     private struct KeptToken {
         var text: String
         var pred: WordPrediction
+        var origIndex: Int
     }
 
     private func cleanLine(_ line: String, model: MLModel) -> String {
         let words = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard words.count >= 2 else { return line }
 
-        // Chunk long transcripts (>~280 words) with overlap so we never silently stop past 512 tokens.
-        let chunkWords = 280
+        // Chunk long transcripts by ACTUAL encoded WordPiece budget so dense technical words
+        // never overflow 512 tokens and leave unscored gaps!
+        let maxChunkWords = 280
         let overlapWords = 32
         var preds = [WordPrediction](repeating: WordPrediction(), count: words.count)
 
         var start = 0
         while start < words.count {
-            let end = min(words.count, start + chunkWords)
-            let slice = Array(words[start..<end])
-            let slicePreds = predictChunk(slice, model: model)
-            let commitFrom = start == 0 ? 0 : overlapWords / 2
-            let commitTo = end == words.count ? slice.count : max(commitFrom, slice.count - overlapWords / 2)
+            let maxEnd = min(words.count, start + maxChunkWords)
+            let slice = Array(words[start..<maxEnd])
+            let (slicePreds, encodedWords) = predictChunk(slice, model: model)
+            let safeEncoded = max(1, encodedWords)
+            let reachedEnd = (start + safeEncoded) >= words.count
+            let commitFrom = start == 0 ? 0 : min(overlapWords / 2, safeEncoded)
+            let commitTo = reachedEnd ? safeEncoded : max(commitFrom, safeEncoded - overlapWords / 2)
             for i in commitFrom..<commitTo {
                 preds[start + i] = slicePreds[i]
             }
-            if end == words.count { break }
-            start = end - overlapWords
+            if reachedEnd { break }
+            let advance = max(1, safeEncoded - overlapWords)
+            start += advance
         }
 
-        // Guard against over-deletions: require confident delete probability for joint model,
-        // and never break fixed 2-word pairs ("kind of", "sort of", "I mean", "you know") in half.
-        for i in 0..<words.count where preds[i].action == 1 {
-            if isJointModel && preds[i].deleteProb < deleteProbThreshold {
+        // Pass 1: Apply confidence threshold to every predicted deletion BEFORE pair resolution,
+        // so forced pair deletions aren't undone on the next loop iteration!
+        if isJointModel {
+            for i in 0..<words.count where preds[i].action == 1 && preds[i].deleteProb < deleteProbThreshold {
                 preds[i].action = 0
-                continue
             }
+        }
+
+        // Pass 2: Enforce atomic 2-word pairs ("kind of", "sort of", "I mean", "you know")
+        // so neither half is ever left orphaned ("Mean, ...", "of content").
+        for i in 0..<words.count {
             let cur = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
-            if i > 0 {
-                let prev = words[i - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
-                if cur == "of" && (prev == "kind" || prev == "sort") {
-                    preds[i].action = 0
-                    continue
-                }
-            }
             if i + 1 < words.count {
                 let next = words[i + 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
                 if (cur == "kind" || cur == "sort") && next == "of" {
-                    preds[i].action = 0
-                    continue
-                }
-                // "I mean" / "you know": delete BOTH words together or keep BOTH (never leave "Mean, ...").
-                if (cur == "i" && next == "mean") || (cur == "you" && next == "know") {
-                    if preds[i + 1].action == 1 || preds[i + 1].deleteProb >= 0.35 {
-                        preds[i + 1].action = 1
-                    } else {
+                    if preds[i].action == 1 || preds[i + 1].action == 1 {
                         preds[i].action = 0
+                        preds[i + 1].action = 0
                     }
-                    continue
+                } else if (cur == "i" && next == "mean") || (cur == "you" && next == "know") {
+                    if preds[i].action == 1 && (preds[i + 1].action == 1 || preds[i + 1].deleteProb >= 0.35) {
+                        preds[i + 1].action = 1
+                    } else if preds[i].action == 1 && preds[i + 1].action != 1 {
+                        preds[i].action = 0
+                    } else if preds[i].action != 1 && preds[i + 1].action == 1 {
+                        preds[i + 1].action = 0
+                    }
                 }
-            }
-        }
-        // Second pass: never delete "mean" after kept "I", or "know" after kept "you".
-        for i in 1..<words.count where preds[i].action == 1 {
-            let prev = words[i - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
-            let cur = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
-            if ((prev == "i" && cur == "mean") || (prev == "you" && cur == "know")) && preds[i - 1].action != 1 {
-                preds[i].action = 0
             }
         }
 
@@ -185,18 +198,18 @@ final class DisfluencyCleaner: @unchecked Sendable {
             case 2:
                 var w = rawWord
                 while w.last == "," { w.removeLast() }
-                if !w.isEmpty { kept.append(KeptToken(text: w, pred: p)) }
+                if !w.isEmpty { kept.append(KeptToken(text: w, pred: p, origIndex: i)) }
             case 3:
                 if let first = rawWord.first {
-                    kept.append(KeptToken(text: first.uppercased() + rawWord.dropFirst(), pred: p))
+                    kept.append(KeptToken(text: first.uppercased() + rawWord.dropFirst(), pred: p, origIndex: i))
                 }
             default:
-                kept.append(KeptToken(text: rawWord, pred: p))
+                kept.append(KeptToken(text: rawWord, pred: p, origIndex: i))
             }
         }
         guard !kept.isEmpty else { return line }
 
-        // 2) If running the joint model, apply optional closed edits, balanced quotes,
+        // 2) If running the joint model, apply safe adjacent compound merges, balanced quotes,
         //    missing periods, and global DP paragraph segmentation.
         if isJointModel {
             applyClosedEdits(&kept)
@@ -205,14 +218,28 @@ final class DisfluencyCleaner: @unchecked Sendable {
         }
 
         var result = kept.map(\.text).joined(separator: " ")
-        result = result.replacingOccurrences(of: #" +([,.;:!?])"#, with: "$1", options: .regularExpression)
+        result = result.replacingOccurrences(of: #" +([,;:!?]|\.(?![A-Za-z_]))"#, with: "$1", options: .regularExpression)
         return result
     }
 
+    /// Unambiguous closed compounds safe to merge (`team work` -> `teamwork`) without ever collapsing
+    /// valid two-word phrases like `some time`, `every day`, `back up` (verb), or `set up` (verb).
+    private static let safeClosedCompounds: Set<String> = [
+        "teamwork", "workflow", "workflows", "codebase", "backend", "frontend", "endpoint", "endpoints",
+        "workspace", "workspaces", "timestamp", "timestamps", "database", "databases", "username",
+        "filename", "filepath", "hostname", "keyboard", "clipboard", "dropdown", "checkbox", "timeline",
+        "deadline", "feedback", "fallback", "rollback", "cooldown", "shortcut", "shortcuts", "snapshot",
+        "playback", "notebook", "playbook", "roadmap", "milestone", "overhead", "override", "overview",
+        "pipeline", "sandbox", "toolbar", "tooltip", "upstream", "webhook", "webhooks", "webpage",
+        "website", "websites", "weekend", "wildcard", "workaround", "changelog", "plaintext", "benchmark",
+        "framework", "network", "homework", "paperwork", "checklist", "blacklist", "whitelist",
+        "spreadsheet", "screenshot", "screenshots", "background", "foreground", "dashboard", "dashboards",
+        "whiteboard", "runtime", "uptime", "downtime", "lifetime", "download", "upload", "payload", "workload",
+    ]
+
     private func applyClosedEdits(_ kept: inout [KeptToken]) {
         // High-precision compound merge only ("team work" -> "teamwork"):
-        // require the merged word to exist in the English dictionary so non-words ("thatthing")
-        // are impossible. Article/preposition insertion (classes 2..4) hurt spoken gold WER and is disabled.
+        // require adjacent original tokens (never merge across a deleted word!) AND an unambiguous closed compound.
         guard kept.contains(where: { $0.pred.editClass == 1 && $0.pred.editProb >= editProbThreshold }) else { return }
         var out: [KeptToken] = []
         out.reserveCapacity(kept.count)
@@ -222,12 +249,13 @@ final class DisfluencyCleaner: @unchecked Sendable {
             if cur.pred.editClass == 1,
                 cur.pred.editProb >= editProbThreshold,
                 i + 1 < kept.count,
+                kept[i + 1].origIndex == cur.origIndex + 1,
                 cur.text.allSatisfy(\.isLetter),
                 let nextFirst = kept[i + 1].text.first, nextFirst.isLowercase
             {
                 let nextBare = kept[i + 1].text.trimmingCharacters(in: .punctuationCharacters)
                 let mergedBare = (cur.text + nextBare).lowercased()
-                if nextBare.allSatisfy(\.isLetter), Vocabulary.isEveryday(mergedBare) {
+                if nextBare.allSatisfy(\.isLetter), Self.safeClosedCompounds.contains(mergedBare) {
                     var merged = kept[i + 1]
                     merged.text = cur.text + kept[i + 1].text
                     out.append(merged)
@@ -323,7 +351,9 @@ final class DisfluencyCleaner: @unchecked Sendable {
             guard wordsBefore >= paragraphMinWordsPerBlock, wordsAfter >= paragraphMinTailWords else { continue }
             let token = kept[i].text
             let pred = kept[i].pred
-            let hasTerminal = token.last.map { ".!?".contains($0) } ?? false
+            // Inspect punctuation inside closing quotes (`done."`) so quoted sentence ends are recognized.
+            let strippedDelims = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"')]"))
+            let hasTerminal = strippedDelims.last.map { ".!?".contains($0) } ?? false
             let bare = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
             if Self.nonTerminalWords.contains(bare) { continue }
             let minP = hasTerminal ? paragraphProbThreshold : paragraphNoPunctProbThreshold
@@ -336,13 +366,13 @@ final class DisfluencyCleaner: @unchecked Sendable {
         guard !candidates.isEmpty else { return [] }
 
         // Soft length prior for a paragraph block of `len` words.
-        // Prefers ~35-85 word blocks, gently allows 16-35w intro/outro blocks when logOdds is strong,
+        // Prefers ~35-85 word blocks, allows tail blocks down to `paragraphMinTailWords` (16w),
         // and penalizes giant >105w walls of text so long notes reliably split at the best boundary.
-        func blockScore(_ len: Int) -> Double {
-            if len < paragraphMinWordsPerBlock { return -1e9 }
+        func blockScore(_ len: Int, isTail: Bool = false) -> Double {
+            let minLen = isTail ? paragraphMinTailWords : paragraphMinWordsPerBlock
+            if len < minLen { return -1e9 }
             if len < 26 { return -1.1 * Double(26 - len) / 10.0 }
             if len <= 85 { return 0.0 }
-            // Gently increasing wall-of-text penalty past 85 words.
             let excess = Double(len - 85)
             return -(excess * excess) / 1600.0
         }
@@ -377,7 +407,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
         var bestLast = -1
         for k in 0..<m {
             let tailLen = total - 1 - candidates[k].index
-            let score = dp[k] + blockScore(tailLen)
+            let score = dp[k] + blockScore(tailLen, isTail: true)
             if score > bestScore {
                 bestScore = score
                 bestLast = k
@@ -414,8 +444,9 @@ final class DisfluencyCleaner: @unchecked Sendable {
             }
 
             let remaining = totalWords - 1 - i
-            let hasTerminalPunct = token.last.map { ".!?".contains($0) } ?? false
-            let hasAnyPunct = token.last.map { ".,!?;:".contains($0) } ?? false
+            let strippedDelims = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"')]"))
+            let hasTerminalPunct = strippedDelims.last.map { ".!?".contains($0) } ?? false
+            let hasAnyPunct = strippedDelims.last.map { ".,!?;:".contains($0) } ?? false
             let bareWord = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
             let isGlueWord = Self.nonTerminalWords.contains(bareWord)
 
@@ -461,29 +492,43 @@ final class DisfluencyCleaner: @unchecked Sendable {
         return token
     }
 
-    private func predictChunk(_ words: [String], model: MLModel) -> [WordPrediction] {
+    private func predictChunk(_ words: [String], model: MLModel) -> ([WordPrediction], Int) {
         var tokenIDs: [Int32] = [clsID]
         var wordIDs: [Int?] = [nil]
+        var encodedWords = 0
 
         for (wordIndex, word) in words.enumerated() {
             let subTokens = tokenizeWord(word)
-            if tokenIDs.count + subTokens.count + 1 > maxLength { break }
+            if tokenIDs.count + subTokens.count + 1 > maxLength {
+                // Always encode at least 1 word (truncated if absurdly long) so the chunk loop makes progress.
+                if encodedWords == 0 {
+                    let room = max(1, maxLength - tokenIDs.count - 1)
+                    for id in subTokens.prefix(room) {
+                        tokenIDs.append(id)
+                        wordIDs.append(wordIndex)
+                    }
+                    encodedWords = 1
+                }
+                break
+            }
             for id in subTokens {
                 tokenIDs.append(id)
                 wordIDs.append(wordIndex)
             }
+            encodedWords += 1
         }
         tokenIDs.append(sepID)
         wordIDs.append(nil)
 
         let seqLen = tokenIDs.count
-        guard seqLen >= 2 else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
+        let empty = [WordPrediction](repeating: WordPrediction(), count: words.count)
+        guard seqLen >= 2 else { return (empty, max(1, encodedWords)) }
 
         guard
             let idsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
             let maskArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
             let posArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
-        else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
+        else { return (empty, encodedWords) }
 
         let idsPtr = idsArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
         let maskPtr = maskArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
@@ -501,13 +546,16 @@ final class DisfluencyCleaner: @unchecked Sendable {
                 "position_ids": MLFeatureValue(multiArray: posArray),
             ]),
             let out = try? model.prediction(from: provider)
-        else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
+        else { return (empty, encodedWords) }
 
         let actionLogits = (out.featureValue(for: "action_logits") ?? out.featureValue(for: "logits"))?.multiArrayValue
-        guard let actionLogits else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
-        let boundaryLogits = out.featureValue(for: "boundary_logits")?.multiArrayValue
-        let quoteLogits = out.featureValue(for: "quote_logits")?.multiArrayValue
-        let editLogits = out.featureValue(for: "edit_logits")?.multiArrayValue
+        guard let actionLogits, hasShape(actionLogits, seqLen: seqLen, minClasses: 4) else { return (empty, encodedWords) }
+        let rawBoundary = out.featureValue(for: "boundary_logits")?.multiArrayValue
+        let boundaryLogits = rawBoundary.flatMap { hasShape($0, seqLen: seqLen, minClasses: 5) ? $0 : nil }
+        let rawQuote = out.featureValue(for: "quote_logits")?.multiArrayValue
+        let quoteLogits = rawQuote.flatMap { hasShape($0, seqLen: seqLen, minClasses: 4) ? $0 : nil }
+        let rawEdit = out.featureValue(for: "edit_logits")?.multiArrayValue
+        let editLogits = rawEdit.flatMap { hasShape($0, seqLen: seqLen, minClasses: 5) ? $0 : nil }
 
         var preds = [WordPrediction](repeating: WordPrediction(), count: words.count)
         var seen = [Bool](repeating: false, count: words.count)
@@ -554,7 +602,14 @@ final class DisfluencyCleaner: @unchecked Sendable {
 
             preds[wid] = pred
         }
-        return preds
+        return (preds, encodedWords)
+    }
+
+    private func hasShape(_ array: MLMultiArray, seqLen: Int, minClasses: Int) -> Bool {
+        array.shape.count == 3
+            && array.strides.count == 3
+            && array.shape[1].intValue >= seqLen
+            && array.shape[2].intValue >= minClasses
     }
 
     private func softmaxProbs(_ array: MLMultiArray, base: Int, stride: Int, count: Int) -> [Float] {
@@ -600,49 +655,52 @@ final class DisfluencyCleaner: @unchecked Sendable {
     private func ensureLoaded() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if loaded { return model != nil }
-        loaded = true
+        if loaded && model != nil { return true }
 
-        let chosenDir: URL
-        let modelFile: String
-        let joint: Bool
-        if hasJointModel {
-            chosenDir = Self.jointDirectory
-            modelFile = "YapFormatter.mlmodelc"
-            joint = true
-        } else if hasFDTModel {
-            chosenDir = Self.defaultDirectory
-            modelFile = "FDTDisfluency.mlmodelc"
-            joint = false
-        } else {
-            return false
+        // Try candidates in order: bundled joint model -> user-cached joint model -> FDT fallback.
+        // If a damaged joint artifact fails to load, fall through to FDT instead of permanently disabling formatting.
+        var candidates: [(URL, String, Bool)] = []
+        if let bundled = Self.bundledJointDirectory, Self.hasValidJointModel(in: bundled) {
+            candidates.append((bundled, "YapFormatter.mlmodelc", true))
         }
-
-        let modelURL = chosenDir.appendingPathComponent(modelFile)
-        let vocabURL = chosenDir.appendingPathComponent("vocab.txt")
-        guard
-            FileManager.default.fileExists(atPath: modelURL.path),
-            let vocabText = try? String(contentsOf: vocabURL, encoding: .utf8)
-        else { return false }
-
-        var map: [String: Int32] = [:]
-        map.reserveCapacity(32_000)
-        var idx: Int32 = 0
-        for line in vocabText.split(separator: "\n", omittingEmptySubsequences: false) {
-            let token = String(line)
-            if !token.isEmpty { map[token] = idx }
-            idx += 1
+        if Self.hasValidJointModel(in: Self.jointDirectory) {
+            candidates.append((Self.jointDirectory, "YapFormatter.mlmodelc", true))
         }
-        self.vocab = map
-        self.clsID = map["[CLS]"] ?? 101
-        self.sepID = map["[SEP]"] ?? 102
-        self.unkID = map["[UNK]"] ?? 100
+        if hasFDTModel {
+            candidates.append((Self.defaultDirectory, "FDTDisfluency.mlmodelc", false))
+        }
+        guard !candidates.isEmpty else { return false }
 
-        let config = MLModelConfiguration()
-        config.computeUnits = .all
-        self.model = try? MLModel(contentsOf: modelURL, configuration: config)
-        self.isJointModel = joint && (self.model != nil)
-        return self.model != nil
+        for (chosenDir, modelFile, joint) in candidates {
+            let modelURL = chosenDir.appendingPathComponent(modelFile)
+            let vocabURL = chosenDir.appendingPathComponent("vocab.txt")
+            guard
+                FileManager.default.fileExists(atPath: modelURL.path),
+                let vocabText = try? String(contentsOf: vocabURL, encoding: .utf8)
+            else { continue }
+
+            let config = MLModelConfiguration()
+            config.computeUnits = .all
+            guard let loadedModel = try? MLModel(contentsOf: modelURL, configuration: config) else { continue }
+
+            var map: [String: Int32] = [:]
+            map.reserveCapacity(32_000)
+            var idx: Int32 = 0
+            for line in vocabText.split(separator: "\n", omittingEmptySubsequences: false) {
+                let token = String(line)
+                if !token.isEmpty { map[token] = idx }
+                idx += 1
+            }
+            self.vocab = map
+            self.clsID = map["[CLS]"] ?? 101
+            self.sepID = map["[SEP]"] ?? 102
+            self.unkID = map["[UNK]"] ?? 100
+            self.model = loadedModel
+            self.isJointModel = joint
+            self.loaded = true
+            return true
+        }
+        return false
     }
 
     /// Splits a single whitespace-delimited word the way BERT's BasicTokenizer + WordPieceTokenizer does (cased).

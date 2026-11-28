@@ -49,14 +49,37 @@ enum ModelID: String, CaseIterable {
         }
     }
 
+    static let fluidProRequiredFiles: [String] = [
+        "config.json",
+        "parakeet_v3_vocab.json",
+        "Preprocessor.mlmodelc/coremldata.bin",
+        "Preprocessor.mlmodelc/metadata.json",
+        "Preprocessor.mlmodelc/model.mil",
+        "Preprocessor.mlmodelc/weights/weight.bin",
+        "Encoder.mlmodelc/coremldata.bin",
+        "Encoder.mlmodelc/metadata.json",
+        "Encoder.mlmodelc/model.mil",
+        "Encoder.mlmodelc/weights/weight.bin",
+        "Decoder.mlmodelc/coremldata.bin",
+        "Decoder.mlmodelc/metadata.json",
+        "Decoder.mlmodelc/model.mil",
+        "Decoder.mlmodelc/weights/weight.bin",
+        "JointDecision.mlmodelc/coremldata.bin",
+        "JointDecision.mlmodelc/metadata.json",
+        "JointDecision.mlmodelc/model.mil",
+        "JointDecision.mlmodelc/weights/weight.bin",
+    ]
+
     var isCached: Bool {
         if self == .fluidPro {
             let dir = Self.fluidProDirectory
-            return FileManager.default.fileExists(atPath: dir.appendingPathComponent("Encoder.mlmodelc").path)
-                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("Decoder.mlmodelc").path)
-                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("JointDecision.mlmodelc").path)
-                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("Preprocessor.mlmodelc").path)
-                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("parakeet_v3_vocab.json").path)
+            return Self.fluidProRequiredFiles.allSatisfy { rel in
+                let path = dir.appendingPathComponent(rel).path
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                    let size = attrs[.size] as? NSNumber
+                else { return false }
+                return size.int64Value > 0
+            }
         }
         if let version = tdtVersion {
             return AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: version), version: version)

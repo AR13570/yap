@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var learnedStore = LearnedStore.load()
     private var transcriber: Transcriber!
     private var loadTask: Task<Void, Error>?
+    private var loadGeneration = 0
     private var hotkey: HotkeyMonitor!
     private var statusItem: NSStatusItem!
     private var permissionTimer: Timer?
@@ -284,6 +285,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     // MARK: - Setup
 
     private func loadModel() {
+        loadGeneration += 1
+        let thisLoad = loadGeneration
         state.phase = "loading model"
         state.modelReady = false
         let transcriber = self.transcriber!
@@ -291,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let task = Task {
             try await transcriber.load { message in
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.state.model == modelID, !self.state.modelReady else { return }
+                    guard let self, self.loadGeneration == thisLoad, self.state.model == modelID, !self.state.modelReady else { return }
                     self.state.phase = message
                     self.refresh()
                 }
@@ -302,7 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let started = Date()
             do {
                 try await task.value
-                guard self.state.model == modelID else { return }
+                guard self.loadGeneration == thisLoad, self.state.model == modelID else { return }
                 Log.info("model \(self.state.model) ready in \(Self.milliseconds(since: started)) ms")
                 self.state.modelReady = true
                 self.state.phase = "ready"
@@ -315,7 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             } catch is CancellationError {
                 return
             } catch {
-                guard self.state.model == modelID else { return }
+                guard self.loadGeneration == thisLoad, self.state.model == modelID else { return }
                 Log.info("model load failed: \(error.localizedDescription)")
                 self.state.phase = "model failed to load"
                 self.state.error = error.localizedDescription
@@ -607,17 +610,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let screen = screenVocabulary
             screenVocabulary = nil
 
+            let thisTake = self.take
+            let shouldFormat = self.config.format
             Task { @MainActor in
                 do {
                     try await loadTask?.value
                     let started = Date()
                     let transcript = try await transcriber.transcribe(samples, plan: screen?.plan)
+                    // Abort delivery if the user paused Yap or started a newer take while transcribing.
+                    guard !self.config.paused, self.take == thisTake else {
+                        self.phase = .idle
+                        self.hud.hide()
+                        self.refresh()
+                        return
+                    }
                     let raw = transcript.text
+                    // Decide Markdown inline-code eligibility against the actual delivery app, not a stale start app.
                     let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                    let wantsInlineCode = screen?.supportsInlineCode
-                        ?? ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
-                    let text = Dictation.text(
-                        from: raw, format: self.config.format, screen: screen, inlineCode: wantsInlineCode)
+                    let wantsInlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
+                    // Run formatting & neural inference off the main actor so long notes never stall the UI.
+                    let text = await Task.detached(priority: .userInitiated) {
+                        Dictation.text(from: raw, format: shouldFormat, screen: screen, inlineCode: wantsInlineCode)
+                    }.value
+                    guard !self.config.paused, self.take == thisTake else {
+                        self.phase = .idle
+                        self.hud.hide()
+                        self.refresh()
+                        return
+                    }
                     let elapsed = Self.milliseconds(since: started)
                     if transcript.checkedVocabulary {
                         Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")

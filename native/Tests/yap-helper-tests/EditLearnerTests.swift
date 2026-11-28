@@ -50,6 +50,19 @@ final class EditLearnerTests: XCTestCase {
                 original: "Deploy the app now.",
                 edited: "Actually wait until Monday morning."
             ).isEmpty)
+
+        // Meaning-reversing antonyms must never be learned.
+        XCTAssertTrue(
+            EditDiff.extractCorrections(
+                original: "Enable password resets.",
+                edited: "Disable password resets."
+            ).isEmpty)
+
+        // Replacing an everyday word ("cloud") with a proper noun ("Claude") must NOT promote on 1 sighting.
+        let cloudToClaude = EditDiff.extractCorrections(
+            original: "Ask cloud about it.",
+            edited: "Ask Claude about it.")
+        XCTAssertTrue(cloudToClaude.allSatisfy { !$0.isUnusualTerm })
     }
 
     func testEverydayWordRequiresTwoSightingsWhileUnusualTermLearnsImmediately() {
