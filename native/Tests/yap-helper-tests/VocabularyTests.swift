@@ -203,6 +203,24 @@ final class VocabularyTests: XCTestCase {
         XCTAssertEqual(applied.text, "Check Anusha's feedback first.")
     }
 
+    func testUnifyWithinNoteFixesNearMissesToSameNoteTerms() {
+        XCTAssertEqual(
+            Vocabulary.unifyWithinNote("Ask Mayank if my Yank can check Mayan's notes."),
+            "Ask Mayank if Mayank can check Mayank's notes.")
+        XCTAssertEqual(
+            Vocabulary.unifyWithinNote("Switch Codex to the new codecs endpoint."),
+            "Switch Codex to the new Codex endpoint.")
+        XCTAssertEqual(
+            Vocabulary.unifyWithinNote("Compare Gemini against Gemni on the benchmark."),
+            "Compare Gemini against Gemini on the benchmark.")
+        XCTAssertEqual(
+            Vocabulary.unifyWithinNote("We use OpenRouter because open router has lower latency."),
+            "We use OpenRouter because OpenRouter has lower latency.")
+        // Ordinary words without a matching canonical term in the same note stay untouched.
+        let clean = "Check the locks and the logs on the server today."
+        XCTAssertEqual(Vocabulary.unifyWithinNote(clean), clean)
+    }
+
     func testNearMissCheckIsFast() {
         let terms = (0..<100).map { "Term\($0)Name" }
         let transcript = String(repeating: "we should ship the new release to production tomorrow morning ", count: 10)

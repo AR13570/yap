@@ -17,6 +17,61 @@ enum ScreenContext {
     private static var enabledElectronApps: Set<pid_t> = []
     private static let lock = NSLock()
 
+    /// Apps where Markdown inline backticks (`Transcriber.swift`, `.env`, `snake_case`) are
+    /// rendered or expected: AI coding clients, editors, terminals, developer tools, and browsers.
+    /// Plain-text chat/email/notes apps (iMessage, WhatsApp, Mail, Notes) stay plain text.
+    private static let plainTextApps: Set<String> = [
+        "com.apple.MobileSMS",
+        "net.whatsapp.WhatsApp",
+        "net.whatsapp.WhatsAppDesktop",
+        "com.apple.mail",
+        "com.apple.Notes",
+        "com.apple.TextEdit",
+        "com.apple.iWork.Pages",
+        "com.apple.iWork.Keynote",
+        "com.apple.iWork.Numbers",
+        "ru.keepcoder.Telegram",
+        "org.whispersystems.signal-desktop",
+    ]
+
+    private static let markdownCodeApps: Set<String> = [
+        "com.t3tools.t3code",
+        "com.microsoft.VSCode",
+        "com.microsoft.VSCodeInsiders",
+        "com.todesktop.230313mzl4w4u92",  // Cursor
+        "com.exafunction.windsurf",
+        "dev.zed.Zed",
+        "com.apple.dt.Xcode",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "com.mitchellh.ghostty",
+        "dev.warp.Warp-Stable",
+        "com.github.wez.wezterm",
+        "io.alacritty",
+        "net.kovidgoyal.kitty",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.Discord",
+        "com.linear",
+        "notion.id",
+        "md.obsidian",
+        "com.anthropic.claudefordesktop",
+        "com.openai.chat",
+        "com.raycast.macos",
+        "com.apple.Safari",
+        "com.google.Chrome",
+        "company.thebrowser.Browser",
+        "net.imput.helium",
+        "com.brave.Browser",
+        "org.mozilla.firefox",
+    ]
+
+    static func supportsInlineCode(bundleIdentifier: String?) -> Bool {
+        guard let id = bundleIdentifier, !id.isEmpty else { return false }
+        if plainTextApps.contains(id) { return false }
+        if markdownCodeApps.contains(id) { return true }
+        return id.hasPrefix("com.jetbrains.") || id.hasPrefix("com.sublimetext.")
+    }
+
     /// Visible text of the frontmost window, gathered within `budget` seconds: first the element
     /// being typed into, then everything on screen in the window, skipping content scrolled out
     /// of view. Safe to call off the main thread.

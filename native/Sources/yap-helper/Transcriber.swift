@@ -367,20 +367,29 @@ struct ScreenVocabulary: Sendable {
     var identifiers: [String]
     /// Every short phrase on screen by sound, so "Yeah, plugs" can become "yap logs".
     var phrases: Vocabulary.PhraseIndex
+    /// Code tokens/commands that appeared inside backticks on screen.
+    var codeTokens: Set<String>
+    /// Whether the active app renders/expects Markdown inline code backticks.
+    var supportsInlineCode: Bool
     var plan: VocabularyPlan?
 
     /// `texts` is what is on screen; `always` are the words the user always wants listened for.
-    init(texts: [String], always: [String]) {
+    init(texts: [String], always: [String], supportsInlineCode: Bool = false) {
         terms = Vocabulary.terms(in: texts, always: always)
         identifiers = Vocabulary.identifiers(in: texts)
         phrases = Vocabulary.phraseIndex(from: texts + always)
+        codeTokens = Vocabulary.codeTokens(in: texts)
+        self.supportsInlineCode = supportsInlineCode
     }
 }
 
 /// The text steps every take goes through after the model, shared by the app and the CLI so
 /// that what is measured is what is pasted.
 enum Dictation {
-    static func text(from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?) -> String {
+    static func text(
+        from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?,
+        inlineCode: Bool? = nil
+    ) -> String {
         var text = transcript
         if format {
             // 1) Deterministic restarts/stutters/commands/lists first so exact phrase repeats
@@ -391,10 +400,14 @@ enum Dictation {
                 text = DisfluencyCleaner.shared.clean(text)
                 text = Formatter.tidy(text)
             }
+            text = Vocabulary.unifyWithinNote(text)
         }
         if let screen {
             text = Vocabulary.snap(text, to: screen.identifiers + screen.terms)
             text = Vocabulary.soundAlike(text, phrases: screen.phrases)
+        }
+        if format, (inlineCode ?? screen?.supportsInlineCode ?? false) {
+            text = Formatter.formatInlineCode(text, screenCodeTokens: screen?.codeTokens ?? [])
         }
         return text
     }

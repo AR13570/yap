@@ -249,6 +249,37 @@ final class FormatterTests: XCTestCase {
         assertFormats("Check the API and the APP logs.", "Check the API and the APP logs.")
     }
 
+    func testPreservesLegitimateDoubleTo() {
+        assertFormats("The one I was talking to to rename the workspace.", "The one I was talking to to rename the workspace.")
+        assertFormats("Who are you going to to get approval?", "Who are you going to to get approval?")
+        assertFormats("We need to to ship this today.", "We need to ship this today.")
+    }
+
+    func testSpokenCodeNamesAndInlineBackticks() {
+        // Spoken dotfiles & filenames collapse cleanly in Formatter.format.
+        assertFormats("Update dot env and dot gitignore plus Transcriber dot swift and package dot json.",
+                      "Update .env and .gitignore plus Transcriber.swift and package.json.")
+        // Inline code backticking wraps unambiguous code syntax while preserving punctuation & brands.
+        let formatted = Formatter.formatInlineCode(
+            "Check Transcriber.swift, .env, .gitignore, edit_logits, YAP_REQUIRE_SIGNING, unifyWithinNote, Formatter.format, /pricing, and --release.",
+            screenCodeTokens: ["yap logs", "DisfluencyCleaner"])
+        XCTAssertEqual(
+            formatted,
+            "Check `Transcriber.swift`, `.env`, `.gitignore`, `edit_logits`, `YAP_REQUIRE_SIGNING`, `unifyWithinNote`, `Formatter.format`, `/pricing`, and `--release`.")
+        // Screen-backticked tokens & phrases wrap cleanly too.
+        XCTAssertEqual(
+            Formatter.formatInlineCode("Run yap logs to inspect DisfluencyCleaner.", screenCodeTokens: ["yap logs", "DisfluencyCleaner"]),
+            "Run `yap logs` to inspect `DisfluencyCleaner`.")
+        // Brand names, URLs, domains, emails, and decimals stay plain text (no stray backticks).
+        let plain = "Use macOS, iPhone, iMessage, fal.ai, linear.app, r@raj.how, https://github.com/xrehpicx/yap, and Sol 6.2."
+        XCTAssertEqual(Formatter.formatInlineCode(plain), plain)
+        // App gating: T3 Code & Cursor get inline code; iMessage & WhatsApp stay plain text.
+        XCTAssertTrue(ScreenContext.supportsInlineCode(bundleIdentifier: "com.t3tools.t3code"))
+        XCTAssertTrue(ScreenContext.supportsInlineCode(bundleIdentifier: "com.microsoft.VSCode"))
+        XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "com.apple.MobileSMS"))
+        XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "net.whatsapp.WhatsApp"))
+    }
+
     func testIsFastEnoughToIgnore() {
         let text = String(repeating: "Um, so the the plan is, uh, simple. First, we build. Second, we ship. ", count: 4)
         let started = Date()

@@ -60,6 +60,25 @@ enum Vocabulary {
 
     /// Ticket and issue keys such as RE-727, ENG-4521 or PR42.
     private static let identifier = try! NSRegularExpression(pattern: #"\b[A-Za-z]{2,10}[-_]?[0-9]{1,7}\b"#)
+    /// Inline code spans already backticked on screen (`yap logs`, `DisfluencyCleaner`, `edit_logits`).
+    private static let screenBacktick = try! NSRegularExpression(pattern: #"`([^`\n]{2,48})`"#)
+
+    /// Extracts short code tokens/commands that literally appeared inside backticks on screen
+    /// so we can preserve their inline code formatting when dictated back in a developer app.
+    static func codeTokens(in texts: [String]) -> Set<String> {
+        var found: Set<String> = []
+        for text in texts {
+            for match in screenBacktick.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                guard let range = Range(match.range(at: 1), in: text) else { continue }
+                let token = text[range].trimmingCharacters(in: .whitespaces)
+                guard token.count >= 3, token.count <= 40, token.split(separator: " ").count <= 4 else { continue }
+                // Skip single ordinary lowercase English words so normal prose isn't accidentally backticked.
+                if !token.contains(" "), token.allSatisfy(\.isLowercase), isEveryday(token) { continue }
+                found.insert(token)
+            }
+        }
+        return found
+    }
     /// Runs of letters or digits: "Re", "727".
     private static let alphanumeric = try! NSRegularExpression(pattern: #"[A-Za-z0-9]+"#)
     /// The same, with contractions and possessives kept whole: "don't", "it's", "Priya's". Split
@@ -120,6 +139,153 @@ enum Vocabulary {
                 break
             }
             if !matched { index += 1 }
+        }
+        return output + text[cursor...]
+    }
+
+    /// Within-utterance entity consistency: if a recording already contains a canonical proper noun
+    /// or domain term (e.g., "Mayank", "Codex", "Gemini", "OpenRouter"), unify phonetic/spelling
+    /// near-misses elsewhere in the *same* recording ("my Yank" -> "Mayank", "codecs" -> "Codex",
+    /// "Gemni" -> "Gemini", "open router" -> "OpenRouter"). Zero screen-noise risk because every
+    /// target term was literally recognized in this same take.
+    static func unifyWithinNote(_ text: String) -> String {
+        let tokens = alphanumeric.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+            Range($0.range, in: text)
+        }
+        guard tokens.count >= 4 else { return text }
+
+        // Collect canonical proper nouns / unusual terms already recognized in this utterance,
+        // along with occurrence counts so higher-frequency / real-spelling forms win over typos
+        // (e.g. "Gemini" wins over "Gemni"; "Mayank" wins over "Mayan").
+        let nonEntityCaps: Set<String> = [
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+            "january", "february", "march", "april", "june", "july", "august", "september",
+            "october", "november", "december", "english", "indian", "american",
+        ]
+        var counts: [String: Int] = [:]
+        var canonicalByLower: [String: String] = [:]
+        var firstPos: [String: Int] = [:]
+        for (idx, range) in tokens.enumerated() {
+            let word = String(text[range])
+            guard word.count >= 4 else { continue }
+            let lower = word.lowercased()
+            let midSentenceCap: Bool
+            if idx > 0, word.first?.isUppercase == true, !word.allSatisfy(\.isUppercase), !nonEntityCaps.contains(lower) {
+                let gap = text[tokens[idx - 1].upperBound..<range.lowerBound]
+                midSentenceCap = !gap.contains(where: { ".!?\n:".contains($0) })
+            } else {
+                midSentenceCap = false
+            }
+            guard isTerm(word) || midSentenceCap else { continue }
+            counts[lower, default: 0] += 1
+            if canonicalByLower[lower] == nil {
+                canonicalByLower[lower] = word
+                firstPos[lower] = idx
+            }
+        }
+        guard !canonicalByLower.isEmpty else { return text }
+
+        // Precompute sound keys, normalized letter keys & ranking score for canonical terms.
+        struct Target {
+            let term: String
+            let lower: String
+            let norm: [UInt8]
+            let sound: [UInt8]
+            let count: Int
+            let knownWord: Bool
+            let firstIndex: Int
+
+            func outranks(_ other: Target) -> Bool {
+                if count != other.count { return count > other.count }
+                if knownWord != other.knownWord { return knownWord }
+                if norm.count != other.norm.count { return norm.count > other.norm.count }
+                return firstIndex < other.firstIndex
+            }
+        }
+        let targetByLower: [String: Target] = Dictionary(uniqueKeysWithValues: canonicalByLower.compactMap { lower, term in
+            let norm = normalized(term)
+            let sound = soundKey(term)
+            guard norm.count >= 4, sound.count >= 3 else { return nil }
+            let t = Target(
+                term: term,
+                lower: lower,
+                norm: norm,
+                sound: sound,
+                count: counts[lower] ?? 1,
+                knownWord: isEveryday(term),
+                firstIndex: firstPos[lower] ?? 0
+            )
+            return (lower, t)
+        })
+        let targets = targetByLower.values.sorted { $0.outranks($1) }
+        guard !targets.isEmpty else { return text }
+
+        var output = ""
+        var cursor = text.startIndex
+        var index = 0
+        var scratch = DistanceScratch()
+
+        while index < tokens.count {
+            var replaced = false
+            // Check 2-word spans first ("my Yank" -> "Mayank", "open router" -> "OpenRouter"), then 1-word ("codecs" -> "Codex", "Gemni" -> "Gemini").
+            for length in stride(from: min(2, tokens.count - index), through: 1, by: -1) {
+                let spanRange = tokens[index].lowerBound..<tokens[index + length - 1].upperBound
+                let surface = String(text[spanRange])
+                guard length == 1 || surface.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" }) else { continue }
+                let surfaceLower = surface.lowercased()
+                let surfaceNorm = normalized(surface)
+                guard surfaceNorm.count >= 4 else { continue }
+
+                let selfTarget = length == 1 ? targetByLower[surfaceLower] : nil
+
+                // Compute sound key on the concatenated letters so split words ("my Yank" -> "myYank")
+                // share the same medial-vowel/glide behavior as the single word ("Mayank").
+                let joinedSurface = length == 1 ? surface : String(surface.filter { $0.isLetter || $0.isNumber })
+                let spanSound = soundKey(joinedSurface)
+                guard spanSound.count >= 2 else { continue }
+
+                for target in targets {
+                    if surfaceLower == target.lower { continue }
+                    // If the surface token is itself a canonical candidate, only replace it with a strictly higher-ranked one.
+                    if let own = selfTarget, !target.outranks(own) { continue }
+                    // Exact letters split into 2 words ("open router" -> "OpenRouter").
+                    if length == 2 && surfaceNorm == target.norm {
+                        output += text[cursor..<spanRange.lowerBound] + target.term
+                        cursor = spanRange.upperBound
+                        index += length
+                        replaced = true
+                        break
+                    }
+                    let sim = similarity(surfaceNorm, target.norm, scratch: &scratch)
+                    // 1) Exact same sound key + close letters ("my Yank" -> "Mayank", "codecs" -> "Codex", "Gemni" -> "Gemini").
+                    let soundMatch = spanSound.count >= 3 && spanSound == target.sound
+                        && sim >= (length == 2 ? 0.72 : 0.65)
+                        && surfaceNorm.first == target.norm.first
+                    // 2) Single-character drop/edit on a capitalized or non-dictionary proper-noun near-miss ("Mayan" -> "Mayank").
+                    let nearSpellMatch = length == 1
+                        && target.norm.count >= 5
+                        && !target.knownWord
+                        && (surface.first?.isUppercase == true || !isEveryday(surface))
+                        && sim >= 0.82
+                        && surfaceNorm.first == target.norm.first
+                    if soundMatch || nearSpellMatch {
+                        // Guard against swallowing an unrelated everyday pair where one word is already close to target.
+                        if length == 2 {
+                            let parts = surface.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                            if parts.contains(where: { similarity(normalized(String($0)), target.norm, scratch: &scratch) >= 0.8 }) {
+                                continue
+                            }
+                        }
+                        output += text[cursor..<spanRange.lowerBound] + target.term
+                        cursor = spanRange.upperBound
+                        index += length
+                        replaced = true
+                        break
+                    }
+                }
+                if replaced { break }
+            }
+            if !replaced { index += 1 }
         }
         return output + text[cursor...]
     }

@@ -27,14 +27,15 @@ final class DisfluencyCleaner: @unchecked Sendable {
 
     // Conservative thresholds tuned on dev to eliminate false breaks / stray quotes while fixing walls of text & run-ons.
     var deleteProbThreshold: Float = 0.72
-    var paragraphMinTotalWords = 75
-    var paragraphMinWordsPerBlock = 42
-    var paragraphMinTailWords = 18
-    var paragraphProbThreshold: Float = 0.34
-    var paragraphNoPunctProbThreshold: Float = 0.72
+    var paragraphMinTotalWords = 58
+    var paragraphMinWordsPerBlock = 20
+    var paragraphMinTailWords = 16
+    var paragraphProbThreshold: Float = 0.28
+    var paragraphNoPunctProbThreshold: Float = 0.68
     var sentenceInsertProbThreshold: Float = 0.88
     var quoteSingleProbThreshold: Float = 0.82
     var quoteSpanProbThreshold: Float = 0.80
+    var editProbThreshold: Float = 0.78
 
     private static let singleQuoteTriggers: Set<String> = [
         "say", "says", "said", "saying", "ask", "asks", "asked", "asking",
@@ -99,6 +100,9 @@ final class DisfluencyCleaner: @unchecked Sendable {
         var paraProb: Float = 0
         var quoteClass: Int = 0
         var quoteProb: Float = 0
+        /// Optional 4th head (v3): 0=NONE, 1=MERGE_NEXT, 2=INSERT_THE_BEFORE, 3=INSERT_A_BEFORE, 4=INSERT_FOR_BEFORE
+        var editClass: Int = 0
+        var editProb: Float = 0
     }
 
     private struct KeptToken {
@@ -130,17 +134,25 @@ final class DisfluencyCleaner: @unchecked Sendable {
         }
 
         // Guard against over-deletions: require confident delete probability for joint model,
-        // and never drop "of" after "kind"/"sort".
+        // and never break "kind of" / "sort of" into a stray "of" or "kind".
         for i in 0..<words.count where preds[i].action == 1 {
             if isJointModel && preds[i].deleteProb < deleteProbThreshold {
                 preds[i].action = 0
                 continue
             }
+            let cur = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
             if i > 0 {
                 let prev = words[i - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
-                let cur = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
                 if cur == "of" && (prev == "kind" || prev == "sort") {
                     preds[i].action = 0
+                    continue
+                }
+            }
+            if i + 1 < words.count {
+                let next = words[i + 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                if (cur == "kind" || cur == "sort") && next == "of" {
+                    preds[i].action = 0
+                    continue
                 }
             }
         }
@@ -167,8 +179,10 @@ final class DisfluencyCleaner: @unchecked Sendable {
         }
         guard !kept.isEmpty else { return line }
 
-        // 2) If running the 3-head joint model, apply balanced quotes + missing periods + paragraph breaks.
+        // 2) If running the joint model, apply optional closed edits, balanced quotes,
+        //    missing periods, and global DP paragraph segmentation.
         if isJointModel {
+            applyClosedEdits(&kept)
             applyQuotes(&kept)
             return reconstructWithBoundaries(kept)
         }
@@ -176,6 +190,38 @@ final class DisfluencyCleaner: @unchecked Sendable {
         var result = kept.map(\.text).joined(separator: " ")
         result = result.replacingOccurrences(of: #" +([,.;:!?])"#, with: "$1", options: .regularExpression)
         return result
+    }
+
+    private func applyClosedEdits(_ kept: inout [KeptToken]) {
+        // High-precision compound merge only ("team work" -> "teamwork"):
+        // require the merged word to exist in the English dictionary so non-words ("thatthing")
+        // are impossible. Article/preposition insertion (classes 2..4) hurt spoken gold WER and is disabled.
+        guard kept.contains(where: { $0.pred.editClass == 1 && $0.pred.editProb >= editProbThreshold }) else { return }
+        var out: [KeptToken] = []
+        out.reserveCapacity(kept.count)
+        var i = 0
+        while i < kept.count {
+            let cur = kept[i]
+            if cur.pred.editClass == 1,
+                cur.pred.editProb >= editProbThreshold,
+                i + 1 < kept.count,
+                cur.text.allSatisfy(\.isLetter),
+                let nextFirst = kept[i + 1].text.first, nextFirst.isLowercase
+            {
+                let nextBare = kept[i + 1].text.trimmingCharacters(in: .punctuationCharacters)
+                let mergedBare = (cur.text + nextBare).lowercased()
+                if nextBare.allSatisfy(\.isLetter), Vocabulary.isEveryday(mergedBare) {
+                    var merged = kept[i + 1]
+                    merged.text = cur.text + kept[i + 1].text
+                    out.append(merged)
+                    i += 2
+                    continue
+                }
+            }
+            out.append(cur)
+            i += 1
+        }
+        kept = out
     }
 
     private func applyQuotes(_ kept: inout [KeptToken]) {
@@ -240,12 +286,101 @@ final class DisfluencyCleaner: @unchecked Sendable {
         return "\(core)\"\(trailing)"
     }
 
+    /// Global dynamic-programming paragraph boundary decoder:
+    /// Scores all candidate sentence ends (and high-confidence run-on boundaries) jointly with
+    /// the model's paragraph probability + a soft block-length prior, choosing the globally optimal
+    /// sequence of paragraph breaks (including 0 breaks for short/cohesive notes).
+    private func chooseParagraphBreaks(_ kept: [KeptToken]) -> Set<Int> {
+        let total = kept.count
+        guard total >= paragraphMinTotalWords else { return [] }
+
+        // Collect candidate break indices (word index i means break AFTER kept[i]).
+        struct Candidate {
+            let index: Int
+            let bonus: Double
+        }
+        var candidates: [Candidate] = []
+        for i in 0..<(total - 1) {
+            let wordsBefore = i + 1
+            let wordsAfter = total - 1 - i
+            guard wordsBefore >= paragraphMinWordsPerBlock, wordsAfter >= paragraphMinTailWords else { continue }
+            let token = kept[i].text
+            let pred = kept[i].pred
+            let hasTerminal = token.last.map { ".!?".contains($0) } ?? false
+            let bare = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            if Self.nonTerminalWords.contains(bare) { continue }
+            let minP = hasTerminal ? paragraphProbThreshold : paragraphNoPunctProbThreshold
+            guard pred.paraProb >= minP else { continue }
+            // Log-odds evidence from the neural paragraph head, slightly favoring real sentence ends.
+            let p = Double(min(max(pred.paraProb, 1e-4), 1 - 1e-4))
+            let logOdds = log(p / (1.0 - p)) + (hasTerminal ? 0.85 : -0.45)
+            candidates.append(Candidate(index: i, bonus: logOdds))
+        }
+        guard !candidates.isEmpty else { return [] }
+
+        // Soft length prior for a paragraph block of `len` words.
+        // Prefers ~35-85 word blocks, gently allows 16-35w intro/outro blocks when logOdds is strong,
+        // and penalizes giant >105w walls of text so long notes reliably split at the best boundary.
+        func blockScore(_ len: Int) -> Double {
+            if len < paragraphMinWordsPerBlock { return -1e9 }
+            if len < 26 { return -1.1 * Double(26 - len) / 10.0 }
+            if len <= 85 { return 0.0 }
+            // Gently increasing wall-of-text penalty past 85 words.
+            let excess = Double(len - 85)
+            return -(excess * excess) / 1600.0
+        }
+
+        // DP over candidate positions: nodes are start=-1, candidates[0..m-1], end=total-1.
+        // `dp[k]` = best score ending a paragraph at candidate k.
+        let m = candidates.count
+        let breakCost = 1.45  // parsimony penalty calibrated for v3.1's sharper paragraph logits
+        var dp = [Double](repeating: -1e9, count: m)
+        var prev = [Int](repeating: -1, count: m)
+
+        for k in 0..<m {
+            let idx = candidates[k].index
+            // Option 1: first break in the note at candidate k
+            let firstLen = idx + 1
+            dp[k] = blockScore(firstLen) + candidates[k].bonus - breakCost
+            prev[k] = -1
+            // Option 2: previous break at j < k
+            for j in 0..<k {
+                let blockLen = idx - candidates[j].index
+                if blockLen < paragraphMinWordsPerBlock { continue }
+                let score = dp[j] + blockScore(blockLen) + candidates[k].bonus - breakCost
+                if score > dp[k] {
+                    dp[k] = score
+                    prev[k] = j
+                }
+            }
+        }
+
+        // Compare 0-break solution against best ending at each candidate k + tail block.
+        var bestScore = blockScore(total)
+        var bestLast = -1
+        for k in 0..<m {
+            let tailLen = total - 1 - candidates[k].index
+            let score = dp[k] + blockScore(tailLen)
+            if score > bestScore {
+                bestScore = score
+                bestLast = k
+            }
+        }
+
+        var chosen: Set<Int> = []
+        var cur = bestLast
+        while cur >= 0 {
+            chosen.insert(candidates[cur].index)
+            cur = prev[cur]
+        }
+        return chosen
+    }
+
     private func reconstructWithBoundaries(_ kept: [KeptToken]) -> String {
         let totalWords = kept.count
-        let allowParagraphs = totalWords >= paragraphMinTotalWords
+        let paragraphBreaks = chooseParagraphBreaks(kept)
 
         var out = ""
-        var wordsInCurrentParagraph = 0
         var capitalizeNext = false
 
         for i in 0..<totalWords {
@@ -260,7 +395,6 @@ final class DisfluencyCleaner: @unchecked Sendable {
             if i > 0 && !out.hasSuffix("\n") {
                 out += " "
             }
-            wordsInCurrentParagraph += 1
 
             let remaining = totalWords - 1 - i
             let hasTerminalPunct = token.last.map { ".!?".contains($0) } ?? false
@@ -268,20 +402,13 @@ final class DisfluencyCleaner: @unchecked Sendable {
             let bareWord = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
             let isGlueWord = Self.nonTerminalWords.contains(bareWord)
 
-            // 1) Paragraph break (topic shift in long dictations only; never mid-phrase on a glue word)
-            let paraThreshold = hasTerminalPunct ? paragraphProbThreshold : paragraphNoPunctProbThreshold
-            if allowParagraphs,
-                !isGlueWord,
-                remaining >= paragraphMinTailWords,
-                wordsInCurrentParagraph >= paragraphMinWordsPerBlock,
-                pred.paraProb >= paraThreshold
-            {
+            // 1) Globally-chosen paragraph break
+            if paragraphBreaks.contains(i) {
                 if !hasTerminalPunct {
                     while let last = token.last, ",;:".contains(last) { token.removeLast() }
                     token += (pred.boundaryClass == 3 ? "?" : ".")
                 }
                 out += token + "\n\n"
-                wordsInCurrentParagraph = 0
                 capitalizeNext = true
                 continue
             }
@@ -302,7 +429,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
             out += token
         }
 
-        out = out.replacingOccurrences(of: #" +([,.;:!?])"#, with: "$1", options: .regularExpression)
+        out = out.replacingOccurrences(of: #" +([,;:!?]|\.(?![A-Za-z_]))"#, with: "$1", options: .regularExpression)
         return out
     }
 
@@ -363,6 +490,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
         guard let actionLogits else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
         let boundaryLogits = out.featureValue(for: "boundary_logits")?.multiArrayValue
         let quoteLogits = out.featureValue(for: "quote_logits")?.multiArrayValue
+        let editLogits = out.featureValue(for: "edit_logits")?.multiArrayValue
 
         var preds = [WordPrediction](repeating: WordPrediction(), count: words.count)
         var seen = [Bool](repeating: false, count: words.count)
@@ -372,6 +500,8 @@ final class DisfluencyCleaner: @unchecked Sendable {
         let bStrideCls = boundaryLogits?.strides[2].intValue ?? 0
         let qStrideSeq = quoteLogits?.strides[1].intValue ?? 0
         let qStrideCls = quoteLogits?.strides[2].intValue ?? 0
+        let eStrideSeq = editLogits?.strides[1].intValue ?? 0
+        let eStrideCls = editLogits?.strides[2].intValue ?? 0
 
         for ti in 0..<seqLen {
             guard let wid = wordIDs[ti], !seen[wid] else { continue }
@@ -397,6 +527,12 @@ final class DisfluencyCleaner: @unchecked Sendable {
                 let (qBest, qProb) = softmaxArgmax(quoteLogits, base: ti * qStrideSeq, stride: qStrideCls, count: 4)
                 pred.quoteClass = qBest
                 pred.quoteProb = qProb
+            }
+
+            if let editLogits {
+                let (eBest, eProb) = softmaxArgmax(editLogits, base: ti * eStrideSeq, stride: eStrideCls, count: 5)
+                pred.editClass = eBest
+                pred.editProb = eProb
             }
 
             preds[wid] = pred

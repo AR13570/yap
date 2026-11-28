@@ -94,8 +94,34 @@ def paragraph_metrics(pairs):
     }
 
 
-def quote_counts(text):
-    return len(re.findall(r'"[^"\n]{1,120}"', text))
+def quote_spans(text):
+    return [" ".join(ew.normalize(m)) for m in re.findall(r'"([^"\n]{1,140})"', text) if ew.normalize(m)]
+
+
+def quote_metrics(pairs):
+    tp = fp = fn = 0
+    for ref, hyp in pairs:
+        r_spans = quote_spans(ref)
+        h_spans = quote_spans(hyp)
+        used = set()
+        for hs in h_spans:
+            matched = None
+            for ri, rs in enumerate(r_spans):
+                if ri in used:
+                    continue
+                if hs == rs or hs in rs or rs in hs:
+                    matched = ri
+                    break
+            if matched is not None:
+                used.add(matched)
+                tp += 1
+            else:
+                fp += 1
+        fn += len(r_spans) - len(used)
+    p = tp / (tp + fp) if (tp + fp) else 1.0
+    r = tp / (tp + fn) if (tp + fn) else 1.0
+    f1 = 2 * p * r / (p + r) if (p + r) else 0.0
+    return {"tp": tp, "fp": fp, "fn": fn, "f1": round(f1, 3)}
 
 
 def main():
@@ -148,15 +174,14 @@ def main():
 
     pm_w = paragraph_metrics(w_all)
     pm_y = paragraph_metrics(y_all)
-    q_g = sum(quote_counts(rec["gold"]) for rec in gold)
-    q_w = sum(quote_counts(rec["wispr"]) for rec in gold)
-    q_y = sum(quote_counts(rows[rec["id"]]["text"]) for rec in gold)
+    qm_w = quote_metrics(w_all)
+    qm_y = quote_metrics(y_all)
 
     print(f"=== GEMINI TRUE-GOLD BENCHMARK ({len(gold)} clips, Track {args.track}, {args.model}) ===")
-    print(f"{'System':<14} {'All 19':>8} {'Long 11':>9} {'Short 8':>9} | {'Para F1':>8} {'Wall>=90w':>10} {'Bad<50w':>8} {'MidBrk':>7} {'Quotes':>7}")
-    print("-" * 88)
-    print(f"{'Wispr Flow':<14} {ew.closeness(w_all):7.2f}% {ew.closeness(w_long):8.2f}% {ew.closeness(w_short):8.2f}% | {pm_w['paraF1']:8.3f} {pm_w['wallOfText']:>10} {pm_w['shortBadBreaks']:>8} {pm_w['midSentenceBreaks']:>7} {q_w:>3}/{q_g:<3}")
-    print(f"{'Yap':<14} {ew.closeness(y_all):7.2f}% {ew.closeness(y_long):8.2f}% {ew.closeness(y_short):8.2f}% | {pm_y['paraF1']:8.3f} {pm_y['wallOfText']:>10} {pm_y['shortBadBreaks']:>8} {pm_y['midSentenceBreaks']:>7} {q_y:>3}/{q_g:<3}")
+    print(f"{'System':<14} {'All 19':>8} {'Long 11':>9} {'Short 8':>9} | {'Para F1':>8} {'Wall>=90w':>10} {'Bad<50w':>8} {'MidBrk':>7} {'QuoteF1':>12}")
+    print("-" * 93)
+    print(f"{'Wispr Flow':<14} {ew.closeness(w_all):7.2f}% {ew.closeness(w_long):8.2f}% {ew.closeness(w_short):8.2f}% | {pm_w['paraF1']:8.3f} {pm_w['wallOfText']:>10} {pm_w['shortBadBreaks']:>8} {pm_w['midSentenceBreaks']:>7} {qm_w['f1']:5.3f} ({qm_w['tp']}/{qm_w['tp']+qm_w['fn']})")
+    print(f"{'Yap':<14} {ew.closeness(y_all):7.2f}% {ew.closeness(y_long):8.2f}% {ew.closeness(y_short):8.2f}% | {pm_y['paraF1']:8.3f} {pm_y['wallOfText']:>10} {pm_y['shortBadBreaks']:>8} {pm_y['midSentenceBreaks']:>7} {qm_y['f1']:5.3f} ({qm_y['tp']}/{qm_y['tp']+qm_y['fn']},+{qm_y['fp']}fp)")
     if times:
         print(f"Latency: total med={statistics.median(times):.1f}ms p95={ew.percentile(times, 0.95):.1f}ms | format med={statistics.median(fmt_times):.1f}ms")
     elif fmt_times:

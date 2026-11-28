@@ -17,9 +17,11 @@ enum Formatter {
         text = restarts(text)
         text = prefixRepairs(text)
         text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+        text = cleanDoubleTo(text)
         text = fillerWords(text)
         text = selfCorrections(text)
         text = slashPaths(text)
+        text = spokenCodeNames(text)
         text = indefiniteArticles(text)
         text = consistentAcronyms(text)
         text = spokenNumbers(text)
@@ -85,7 +87,33 @@ enum Formatter {
     private static let fillers = regex(#"(?:,\s*)?(?<![\w'])(?:u+m+|u+h+m*|e+r+m+|h+m+)\b(?:[,.](?=\s|$))?"#)
 
     private static let stutters = regex(
-        #"\b(?!had\b|that\b|very\b|bye\b|ha\b|no\b|yes\b|so\b|really\b|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|eleven\b|twelve\b|thirteen\b|fourteen\b|fifteen\b|sixteen\b|seventeen\b|eighteen\b|nineteen\b|twenty\b|thirty\b|forty\b|fifty\b|sixty\b|seventy\b|eighty\b|ninety\b)([a-z]{2,16}|i|a|i'm|it's)(?:\s+\1)+\b"#)
+        #"\b(?!had\b|that\b|very\b|bye\b|ha\b|no\b|yes\b|so\b|really\b|to\b|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|eleven\b|twelve\b|thirteen\b|fourteen\b|fifteen\b|sixteen\b|seventeen\b|eighteen\b|nineteen\b|twenty\b|thirty\b|forty\b|fifty\b|sixty\b|seventy\b|eighty\b|ninety\b)([a-z]{2,16}|i|a|i'm|it's)(?:\s+\1)+\b"#)
+
+    /// Collapse "to to" only when NOT preceded by a verb/particle that legitimately takes a
+    /// prepositional "to" object followed by an infinitive ("talking to to rename", "going to to get").
+    private static let doubleTo = regex(#"\bto\s+to\b"#)
+    private static let legitimateToPredecessors: Set<String> = [
+        "talk", "talks", "talked", "talking", "speak", "speaks", "spoke", "speaking",
+        "listen", "listens", "listened", "listening", "reply", "replies", "replied", "replying",
+        "respond", "responds", "responded", "responding", "connect", "connected", "connecting",
+        "refer", "refers", "referred", "referring", "point", "points", "pointed", "pointing",
+        "link", "links", "linked", "linking", "send", "sent", "sending", "write", "wrote", "writing",
+        "go", "goes", "went", "going", "come", "came", "coming", "reach", "reaches", "reached", "reaching",
+        "out", "up", "back", "over",
+    ]
+
+    private static func cleanDoubleTo(_ input: String) -> String {
+        var text = input
+        for match in doubleTo.matches(in: input, range: input.fullRange).reversed() {
+            guard let range = Range(match.range, in: text) else { continue }
+            let before = text[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            let prevWord = before.split(whereSeparator: { !$0.isLetter && $0 != "'" }).last.map { $0.lowercased() } ?? ""
+            if legitimateToPredecessors.contains(prevWord) { continue }
+            let replacement = text[range].first?.isUppercase == true ? "To" : "to"
+            text.replaceSubrange(range, with: replacement)
+        }
+        return text
+    }
 
     /// Word-prefix self-repair: "tangent tangential" -> "tangential", "config configuration" -> "configuration".
     /// Requires the first word to be lowercase, >= 4 chars, and a strict prefix of the next word.
@@ -705,7 +733,7 @@ enum Formatter {
         (regex(#" *\n *"#), "\n"),
         (regex(#"\n{3,}"#), "\n\n"),
         (regex(#"(?m)^[,;:.]+ *"#), ""),
-        (regex(#" +([,.;:!?])"#), "$1"),
+        (regex(#" +([,;:!?]|\.(?![A-Za-z_]))"#), "$1"),
         (regex(#",(?: *,)+"#), ","),
         (regex(#"[,;:]([.!?])"#), "$1"),
         (regex(#"([.!?]),"#), "$1"),
@@ -727,6 +755,208 @@ enum Formatter {
             text.replaceSubrange(word, with: capitalizedFirst(String(text[word])))
         }
         return text
+    }
+
+    // MARK: - Spoken code names & Markdown inline code
+
+    private static let spokenDotfiles = regex(
+        #"\bdot\s+(env(?:\.(?:local|example|prod|production|dev|development|test))?|env\s+(?:local|example)|gitignore|gitattributes|gitmodules|git|zshrc|bashrc|profile|npmrc|nvmrc|eslintrc(?:\.(?:json|js|cjs))?|prettierrc(?:\.(?:json|js))?|dockerignore|editorconfig|vscode|cursor|github|config|claude|DS_Store)\b"#)
+
+    private static let spokenFileExtension = regex(
+        #"\b([A-Za-z][A-Za-z0-9_-]{1,32})\s+dot\s+(swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|plist|dmg|mlmodelc|mlpackage|gguf|wav|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock)\b"#)
+
+    /// Turns spoken dotfiles ("dot env", "dot gitignore", "dot env local") and filenames
+    /// ("Transcriber dot swift", "package dot json") into real code filenames.
+    private static func spokenCodeNames(_ input: String) -> String {
+        var text = input
+        for match in spokenDotfiles.matches(in: text, range: text.fullRange).reversed() {
+            guard let whole = Range(match.range, in: text),
+                let nameRange = Range(match.range(at: 1), in: text)
+            else { continue }
+            let rawName = String(text[nameRange])
+            let normalizedName = rawName.replacingOccurrences(of: #"\s+"#, with: ".", options: .regularExpression)
+            let cased = normalizedName.lowercased() == "ds_store" ? "DS_Store" : normalizedName.lowercased()
+            text.replaceSubrange(whole, with: "." + cased)
+        }
+        for match in spokenFileExtension.matches(in: text, range: text.fullRange).reversed() {
+            guard let whole = Range(match.range, in: text),
+                let stemRange = Range(match.range(at: 1), in: text),
+                let extRange = Range(match.range(at: 2), in: text)
+            else { continue }
+            let stem = String(text[stemRange])
+            let ext = String(text[extRange]).lowercased()
+            // Avoid collapsing ordinary English phrases like "a dot py" or "the dot json".
+            guard !["a", "an", "the", "to", "in", "on", "of", "or", "is", "my", "this", "that"].contains(stem.lowercased())
+            else { continue }
+            text.replaceSubrange(whole, with: "\(stem).\(ext)")
+        }
+        return text
+    }
+
+    private static let codeFileRegex = regex(
+        #"^[A-Za-z0-9_~./-]+\.(?:swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|c|h|cpp|hpp|cs|php|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|env|local|lock|plist|dmg|pkg|mlmodelc|mlpackage|pt|gguf|wav|txt|csv|xml|vue|svelte|astro|prisma|graphql|proto|tf|gradle|xcodeproj|pbxproj)$"#)
+    private static let dotfileRegex = regex(
+        #"^\.(?:env(?:\.[A-Za-z0-9_-]+)?|git(?:ignore|attributes|modules)?|zshrc|bashrc|zprofile|profile|npmrc|nvmrc|eslintrc(?:\.[A-Za-z0-9_-]+)?|prettierrc(?:\.[A-Za-z0-9_-]+)?|dockerignore|editorconfig|vscode|cursor|github|config|claude|DS_Store|swift|ts|tsx|js|jsx|py|json|md|yml|yaml|toml|sh)$"#)
+    private static let specialCodeFiles: Set<String> = [
+        "Dockerfile", "Makefile", "Procfile", "Gemfile", "Podfile", "Cartfile", "Brewfile", "Package.swift",
+    ]
+    private static let snakeCaseRegex = regex(#"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$"#, caseSensitive: true)
+    private static let screamingConstRegex = regex(#"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"#, caseSensitive: true)
+    private static let lowerCamelCaseRegex = regex(#"^[a-z]{2,}[A-Z][A-Za-z0-9]*$"#, caseSensitive: true)
+    private static let memberAccessRegex = regex(#"^[A-Za-z_][A-Za-z0-9_]*\.[a-z_][A-Za-z0-9_]*(?:\(\))?$"#, caseSensitive: true)
+    private static let funcCallRegex = regex(#"^[A-Za-z_][A-Za-z0-9_]*\(\)$"#, caseSensitive: true)
+    private static let slashRouteRegex = regex(#"^(?:~/[A-Za-z0-9_./-]+|/[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_.:-]+)*)$"#, caseSensitive: true)
+    private static let cliFlagRegex = regex(#"^--[a-z][a-z0-9-]{1,}$"#, caseSensitive: true)
+
+    /// Brand/product names with lowercase-start camelCase that must stay plain text, never backticked.
+    private static let camelCaseBrands: Set<String> = [
+        "iphone", "ipad", "imac", "icloud", "imessage", "ipod", "itunes",
+        "macos", "ios", "watchos", "tvos", "visionos", "ipados",
+        "ebay", "xai", "trpc", "grpc", "phash", "npm", "pnpm", "vite",
+    ]
+    /// Common web TLDs so domain names (`fal.ai`, `linear.app`, `bot.dev`, `raj.how`) are never mistaken for `Type.member`.
+    private static let domainTLDs: Set<String> = [
+        "com", "org", "net", "io", "ai", "app", "dev", "co", "me", "how", "so", "gg", "sh", "xyz", "edu", "gov", "uk", "in",
+    ]
+
+    /// Wraps unambiguous code tokens (file names, dotfiles, `snake_case`, `camelCase`, `ALL_CAPS_VARS`,
+    /// `Type.method`, `/routes`, `--flags`, and backticked tokens from screen context) in Markdown backticks.
+    /// Designed for developer & Markdown-native apps (T3 Code, Cursor, VS Code, Terminal, Slack, Linear, etc.).
+    static func formatInlineCode(_ input: String, screenCodeTokens: Set<String> = []) -> String {
+        guard !input.isEmpty else { return input }
+        // Process per line so paragraph breaks stay untouched.
+        return input
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { formatInlineCodeLine(String($0), screenCodeTokens: screenCodeTokens) }
+            .joined(separator: "\n")
+    }
+
+    private static func formatInlineCodeLine(_ line: String, screenCodeTokens: Set<String>) -> String {
+        guard !line.isEmpty else { return line }
+        // Never touch content already inside backticks: split on existing `...` spans.
+        let segments = splitPreservingBackticks(line)
+        var out = ""
+        for (text, isCode) in segments {
+            if isCode {
+                out += text
+                continue
+            }
+            var segment = text
+            // 1) Wrap multi-word screen-backticked commands/phrases first (e.g., `yap logs`, `npm run build`).
+            let multiWordScreen = screenCodeTokens.filter { $0.contains(" ") }.sorted { $0.count > $1.count }
+            for phrase in multiWordScreen {
+                let pattern = #"(?<![`\w])"# + NSRegularExpression.escapedPattern(for: phrase) + #"(?![`\w])"#
+                if let rx = try? NSRegularExpression(pattern: pattern, options: []) {
+                    segment = rx.stringByReplacingMatches(in: segment, range: segment.fullRange, withTemplate: "`$0`")
+                }
+            }
+            // Re-split so newly wrapped phrases aren't double-wrapped during single-token pass.
+            for (sub, alreadyCode) in splitPreservingBackticks(segment) {
+                if alreadyCode {
+                    out += sub
+                } else {
+                    out += wrapSingleCodeTokens(sub, screenCodeTokens: screenCodeTokens)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func splitPreservingBackticks(_ line: String) -> [(String, Bool)] {
+        var result: [(String, Bool)] = []
+        var cur = ""
+        var inCode = false
+        for ch in line {
+            if ch == "`" {
+                if inCode {
+                    cur.append(ch)
+                    result.append((cur, true))
+                    cur = ""
+                    inCode = false
+                } else {
+                    if !cur.isEmpty { result.append((cur, false)) }
+                    cur = "`"
+                    inCode = true
+                }
+            } else {
+                cur.append(ch)
+            }
+        }
+        if !cur.isEmpty {
+            // Unclosed backtick stays as-is.
+            result.append((cur, false))
+        }
+        return result
+    }
+
+    private static func wrapSingleCodeTokens(_ text: String, screenCodeTokens: Set<String>) -> String {
+        // Split while preserving exact whitespace separators.
+        let parts = text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == " " || $0 == "\t" })
+        // Rebuild preserving exact spacing.
+        var result = ""
+        var idx = text.startIndex
+        for rawPart in parts {
+            let token = String(rawPart)
+            if !token.isEmpty {
+                result += wrapTokenIfCode(token, screenCodeTokens: screenCodeTokens)
+                idx = text.index(idx, offsetBy: token.count)
+            }
+            if idx < text.endIndex {
+                result.append(text[idx])
+                idx = text.index(after: idx)
+            }
+        }
+        return result
+    }
+
+    private static func wrapTokenIfCode(_ token: String, screenCodeTokens: Set<String>) -> String {
+        // Peel outer delimiters like quotes/parens/trailing punctuation so they stay outside backticks.
+        var lead = ""
+        var core = token
+        var trail = ""
+        while let first = core.first, "(\"'[".contains(first) {
+            lead.append(first)
+            core.removeFirst()
+        }
+        while let last = core.last, ".,!?;:)\"']".contains(last) {
+            // Keep `()` at the end of a function call like `clean()` inside the backticks!
+            if last == ")" && core.hasSuffix("()") { break }
+            trail = String(last) + trail
+            core.removeLast()
+        }
+        guard !core.isEmpty, !core.contains("`") else { return token }
+        // Never wrap URLs (`https://...`) or email addresses (`r@raj.how`).
+        if core.contains("://") || core.contains("@") { return token }
+
+        if isInlineCodeToken(core, screenCodeTokens: screenCodeTokens) {
+            return "\(lead)`\(core)`\(trail)"
+        }
+        return token
+    }
+
+    private static func isInlineCodeToken(_ core: String, screenCodeTokens: Set<String>) -> Bool {
+        if specialCodeFiles.contains(core) { return true }
+        if screenCodeTokens.contains(core) { return true }
+        let range = core.fullRange
+        if dotfileRegex.firstMatch(in: core, range: range) != nil { return true }
+        if codeFileRegex.firstMatch(in: core, range: range) != nil { return true }
+        if snakeCaseRegex.firstMatch(in: core, range: range) != nil { return true }
+        if screamingConstRegex.firstMatch(in: core, range: range) != nil { return true }
+        if lowerCamelCaseRegex.firstMatch(in: core, range: range) != nil,
+            !camelCaseBrands.contains(core.lowercased())
+        {
+            return true
+        }
+        if funcCallRegex.firstMatch(in: core, range: range) != nil { return true }
+        if memberAccessRegex.firstMatch(in: core, range: range) != nil {
+            let parts = core.split(separator: ".")
+            if parts.count == 2, !domainTLDs.contains(parts[1].lowercased()) {
+                return true
+            }
+        }
+        if slashRouteRegex.firstMatch(in: core, range: range) != nil { return true }
+        if cliFlagRegex.firstMatch(in: core, range: range) != nil { return true }
+        return false
     }
 
     // MARK: - Helpers

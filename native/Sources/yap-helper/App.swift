@@ -350,12 +350,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard config.usesVocabulary else { return }
         let thisTake = take
         let (readScreen, always, debug) = (config.screenContext, config.vocabulary, config.debug)
+        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let inlineCode = ScreenContext.supportsInlineCode(bundleIdentifier: bundleID)
         let transcriber = self.transcriber!
         Task.detached(priority: .userInitiated) {
             let started = Date()
             let texts = readScreen ? ScreenContext.visibleText() : []
             let readMs = Self.milliseconds(since: started)
-            var vocabulary = ScreenVocabulary(texts: texts, always: always)
+            var vocabulary = ScreenVocabulary(texts: texts, always: always, supportsInlineCode: inlineCode)
             if await transcriber.supportsVocabulary {
                 vocabulary.plan = await transcriber.prepareVocabulary(vocabulary.terms)
             }
@@ -611,7 +613,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     let started = Date()
                     let transcript = try await transcriber.transcribe(samples, plan: screen?.plan)
                     let raw = transcript.text
-                    let text = Dictation.text(from: raw, format: self.config.format, screen: screen)
+                    let frontBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    let wantsInlineCode = screen?.supportsInlineCode
+                        ?? ScreenContext.supportsInlineCode(bundleIdentifier: frontBundleID)
+                    let text = Dictation.text(
+                        from: raw, format: self.config.format, screen: screen, inlineCode: wantsInlineCode)
                     let elapsed = Self.milliseconds(since: started)
                     if transcript.checkedVocabulary {
                         Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")
