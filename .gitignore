@@ -3,3 +3,5 @@ dist/
 native/.build/
 .DS_Store
 *.tgz
+__pycache__/
+*.pyc
