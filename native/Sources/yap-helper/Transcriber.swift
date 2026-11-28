@@ -383,10 +383,14 @@ enum Dictation {
     static func text(from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?) -> String {
         var text = transcript
         if format {
+            // 1) Deterministic restarts/stutters/commands/lists first so exact phrase repeats
+            //    ("The web UI, the web UI", "what files the what files") collapse cleanly.
+            text = Formatter.format(text)
+            // 2) Neural 65M joint tagger removes nuanced fillers & adds paragraphs, missing periods, and quotes.
             if useFDT && DisfluencyCleaner.shared.isAvailable {
                 text = DisfluencyCleaner.shared.clean(text)
+                text = Formatter.tidy(text)
             }
-            text = Formatter.format(text)
         }
         if let screen {
             text = Vocabulary.snap(text, to: screen.identifiers + screen.terms)

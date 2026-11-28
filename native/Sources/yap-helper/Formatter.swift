@@ -15,8 +15,13 @@ enum Formatter {
         // "like" goes before the repeats it sat between are looked for: "get a like a response".
         text = fillerLike(text)
         text = restarts(text)
+        text = prefixRepairs(text)
         text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
         text = fillerWords(text)
+        text = selfCorrections(text)
+        text = slashPaths(text)
+        text = indefiniteArticles(text)
+        text = consistentAcronyms(text)
         text = spokenNumbers(text)
         text = quantities(text)
         text = list(text)
@@ -80,7 +85,27 @@ enum Formatter {
     private static let fillers = regex(#"(?:,\s*)?(?<![\w'])(?:u+m+|u+h+m*|e+r+m+|h+m+)\b(?:[,.](?=\s|$))?"#)
 
     private static let stutters = regex(
-        #"\b(i|the|a|an|to|and|but|so|we|it|in|of|for|on|my|you|they|this|with|at|if|or|i'm|it's)(?:\s+\1)+\b"#)
+        #"\b(?!had\b|that\b|very\b|bye\b|ha\b|no\b|yes\b|so\b|really\b|zero\b|oh\b|one\b|two\b|three\b|four\b|five\b|six\b|seven\b|eight\b|nine\b|ten\b|eleven\b|twelve\b|thirteen\b|fourteen\b|fifteen\b|sixteen\b|seventeen\b|eighteen\b|nineteen\b|twenty\b|thirty\b|forty\b|fifty\b|sixty\b|seventy\b|eighty\b|ninety\b)([a-z]{2,16}|i|a|i'm|it's)(?:\s+\1)+\b"#)
+
+    /// Word-prefix self-repair: "tangent tangential" -> "tangential", "config configuration" -> "configuration".
+    /// Requires the first word to be lowercase, >= 4 chars, and a strict prefix of the next word.
+    private static func prefixRepairs(_ input: String) -> String {
+        let tokens = word.matches(in: input, range: input.fullRange).compactMap { Range($0.range, in: input) }
+        var text = input
+        for index in tokens.indices.reversed() where index + 1 < tokens.count {
+            let cur = input[tokens[index]]
+            let next = input[tokens[index + 1]]
+            guard cur.count >= 4, next.count >= cur.count + 2,
+                input[tokens[index].upperBound..<tokens[index + 1].lowerBound] == " ",
+                cur.allSatisfy({ $0.isLowercase }),
+                next.lowercased().hasPrefix(cur.lowercased()),
+                // Don't collapse ordinary verb/noun inflections like "work working" or "test tests".
+                !["s", "es", "ed", "er", "ly", "ing"].contains(String(next.lowercased().dropFirst(cur.count)))
+            else { continue }
+            text.removeSubrange(tokens[index].lowerBound..<tokens[index + 1].lowerBound)
+        }
+        return text
+    }
 
     // MARK: - False starts
 
@@ -154,10 +179,13 @@ enum Formatter {
             var index = 0
             search: while index < tokens.count {
                 for length in stride(from: min(6, (tokens.count - index) / 2), through: 2, by: -1) {
-                    for gap in 0...(length >= 3 ? 2 : 0) {
+                    for gap in 0...(length >= 3 ? 2 : 1) {
                         let second = index + length + gap
                         guard second + length <= tokens.count,
                             words[index..<(index + length)] == words[second..<(second + length)],
+                            // For a 2-word repeat with a 1-word gap ("what files the what files"),
+                            // only allow a short function/article word in the gap.
+                            !(length == 2 && gap == 1 && !["the", "a", "an", "to", "of", "that", "it", "uh", "um"].contains(words[index + length])),
                             // "this one or this one first" offers two things, and "on and on and on"
                             // is said on purpose; nothing was abandoned.
                             !words[(index + length)..<second].contains(where: { alternatives.contains($0) }),
@@ -265,6 +293,132 @@ enum Formatter {
         }
         for (range, replacement) in edits.reversed() { text.replaceSubrange(range, with: replacement) }
         return text
+    }
+
+    // MARK: - Self-corrections, slash paths, articles, acronym consistency
+
+    /// "sync and just update the, not sync, I mean just update the" -> "just update the".
+    private static let notIMean = regex(#"[,;:\s]*\bnot\s+([a-z]{3,20})[,;:\s]+i mean[,;:\s]+"#)
+
+    private static func selfCorrections(_ input: String) -> String {
+        var text = input
+        while let match = notIMean.firstMatch(in: text, range: text.fullRange),
+            let fullRange = Range(match.range, in: text),
+            let retractedRange = Range(match.range(at: 1), in: text)
+        {
+            let retractedWord = text[retractedRange].lowercased()
+            let before = text[..<fullRange.lowerBound]
+            // Look back within the current clause/sentence (up to ~80 chars) for the retracted word.
+            let sentenceStart = before.lastIndex(where: { ".!?\n".contains($0) }).map { text.index(after: $0) } ?? text.startIndex
+            let window = text[sentenceStart..<fullRange.lowerBound]
+            let pattern = "\\b" + NSRegularExpression.escapedPattern(for: retractedWord) + "\\b"
+            if let backRegex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+                let backMatch = backRegex.matches(in: String(window), range: NSRange(location: 0, length: window.utf16.count)).last
+            {
+                let cutOffset = backMatch.range.location
+                let cutIndex = text.utf16.index(sentenceStart, offsetBy: cutOffset)
+                // Also swallow a leading "if you can " or "to " only if directly duplicating the start after "I mean".
+                text.replaceSubrange(cutIndex..<fullRange.upperBound, with: "")
+            } else {
+                // Couldn't find the retracted word earlier; just leave text untouched to stay safe.
+                break
+            }
+        }
+        return text
+    }
+
+    /// "the slash pricing page" -> "the /pricing page", "slash settings tab" -> "/settings tab".
+    private static let spokenSlash = regex(
+        #"\bslash\s+([A-Za-z][A-Za-z0-9_-]{1,24})(?=\s+(?:page|route|endpoint|path|tab|screen|view|link|url|api|docs|settings|dashboard|landing)\b)"#)
+
+    private static func slashPaths(_ input: String) -> String {
+        var text = input
+        for match in spokenSlash.matches(in: input, range: input.fullRange).reversed() {
+            guard let whole = Range(match.range, in: text), let slug = Range(match.range(at: 1), in: text) else { continue }
+            text.replaceSubrange(whole, with: "/" + text[slug].lowercased())
+        }
+        return text
+    }
+
+    /// "a external" -> "an external", "a opt-in" -> "an opt-in". Skips words pronounced with /j/ or /w/ ("a user", "a one").
+    private static let aBeforeVowel = regex(#"\b(a)\s+([aeiou][a-z-]{2,})\b"#)
+    private static let consonantSoundPrefixes = ["uni", "use", "usu", "uti", "uro", "eur", "one", "onc", "oui"]
+    private static let consonantSoundWords: Set<String> = ["ui", "ux", "url", "urls", "utc", "uuid"]
+
+    private static func indefiniteArticles(_ input: String) -> String {
+        var text = input
+        for match in aBeforeVowel.matches(in: input, range: input.fullRange).reversed() {
+            guard let aRange = Range(match.range(at: 1), in: text),
+                let nextRange = Range(match.range(at: 2), in: text)
+            else { continue }
+            let nextLower = text[nextRange].lowercased()
+            if consonantSoundWords.contains(nextLower) || consonantSoundPrefixes.contains(where: { nextLower.hasPrefix($0) }) {
+                continue
+            }
+            let replacement = text[aRange] == "A" ? "An" : "an"
+            text.replaceSubrange(aRange, with: replacement)
+        }
+        return text
+    }
+
+    /// If a transcript mentions an uppercase acronym (3-6 letters, e.g. IMAI) and also a 1-edit
+    /// near-miss uppercase acronym (e.g. IMI) that is not a common tech acronym, unify to the longer one.
+    private static let acronymToken = regex(#"\b[A-Z]{3,6}\b"#, caseSensitive: true)
+    private static let commonAcronyms: Set<String> = [
+        "API", "APP", "ARN", "AWS", "CLI", "CPU", "CSS", "CSV", "DNS", "DOM", "ENV", "EOF", "FAQ", "FPS",
+        "GCP", "GIF", "GIT", "GPU", "GUI", "HTML", "HTTP", "HTTPS", "IDE", "IOS", "JPG", "JSON", "JWT",
+        "K8S", "LLM", "LOG", "MAC", "MCP", "MD5", "MIME", "MVP", "NPM", "OTP", "PDF", "PHP", "PID", "PNG",
+        "POC", "PR", "RAM", "REST", "RGB", "RSS", "SDK", "SEO", "SHA", "SLA", "SMS", "SQL", "SSH", "SSL",
+        "SSO", "SVG", "TCP", "TLS", "TTL", "TXT", "UDP", "UI", "UID", "URI", "URL", "USB", "UTC", "UUID",
+        "UX", "VIP", "VPN", "WAV", "XML", "YAML", "YML",
+    ]
+
+    private static func consistentAcronyms(_ input: String) -> String {
+        let matches = acronymToken.matches(in: input, range: input.fullRange).compactMap { Range($0.range, in: input) }
+        guard matches.count >= 2 else { return input }
+        var seenOrder: [String] = []
+        var counts: [String: Int] = [:]
+        for r in matches {
+            let tok = String(input[r])
+            if counts[tok] == nil { seenOrder.append(tok) }
+            counts[tok, default: 0] += 1
+        }
+        guard counts.count >= 2 else { return input }
+
+        var remap: [String: String] = [:]
+        for candidate in seenOrder where !commonAcronyms.contains(candidate) {
+            for target in seenOrder where target != candidate && target.count > candidate.count && target.count <= candidate.count + 1 {
+                if isOneEditAway(candidate, target) && candidate.first == target.first {
+                    remap[candidate] = target
+                    break
+                }
+            }
+        }
+        guard !remap.isEmpty else { return input }
+        var text = input
+        for r in matches.reversed() {
+            let tok = String(text[r])
+            if let target = remap[tok] {
+                text.replaceSubrange(r, with: target)
+            }
+        }
+        return text
+    }
+
+    private static func isOneEditAway(_ shorter: String, _ longer: String) -> Bool {
+        let a = Array(shorter), b = Array(longer)
+        guard b.count == a.count + 1 else { return false }
+        var i = 0, j = 0, diffs = 0
+        while i < a.count && j < b.count {
+            if a[i] == b[j] {
+                i += 1; j += 1
+            } else {
+                diffs += 1
+                if diffs > 1 { return false }
+                j += 1
+            }
+        }
+        return true
     }
 
     // MARK: - Numbers
@@ -562,7 +716,7 @@ enum Formatter {
     /// Sentence starts that the edits above may have left lowercase.
     private static let sentenceStart = regex(#"(?:^|[.!?] +|\n)(\p{Ll}+)(?=[\s,.;:!?']|$)"#, caseSensitive: true)
 
-    private static func tidy(_ input: String) -> String {
+    static func tidy(_ input: String) -> String {
         var text = input
         for (pattern, template) in tidyRules {
             text = pattern.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: template)

@@ -1,10 +1,14 @@
 import CoreML
 import Foundation
 
-/// Native Core ML runner for `stillerman/fdt-disfluency-distilbert-66m-v5`:
-/// a 65M-parameter deletion-only disfluency tagger that removes spoken fillers
-/// ("like", "um", "uh", false starts) in ~10 ms without ever inventing words.
+/// Native Core ML runner for Yap's 65M DistilBERT formatting tagger:
+/// - Prefers `yap-formatter-65m-coreml/YapFormatter.mlmodelc` (3-head joint tagger:
+///   action [keep/delete], boundary [comma/period/question/paragraph], and spoken quotes).
+/// - Falls back to `fdt-disfluency-66m-v5-coreml/FDTDisfluency.mlmodelc` (deletion-only).
+/// Runs in ~10-20 ms on Apple Silicon with closed-set token tags only (zero hallucination possible).
 final class DisfluencyCleaner: @unchecked Sendable {
+    static let jointDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/FluidAudio/Models/yap-formatter-65m-coreml", isDirectory: true)
     static let defaultDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/FluidAudio/Models/fdt-disfluency-66m-v5-coreml", isDirectory: true)
 
@@ -12,6 +16,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
 
     private let lock = NSLock()
     private var model: MLModel?
+    private var isJointModel = false
     private var vocab: [String: Int32] = [:]
     private var clsID: Int32 = 101
     private var sepID: Int32 = 102
@@ -20,7 +25,45 @@ final class DisfluencyCleaner: @unchecked Sendable {
 
     private let maxLength = 512
 
+    // Conservative thresholds tuned on dev to eliminate false breaks / stray quotes while fixing walls of text & run-ons.
+    var deleteProbThreshold: Float = 0.72
+    var paragraphMinTotalWords = 75
+    var paragraphMinWordsPerBlock = 42
+    var paragraphMinTailWords = 18
+    var paragraphProbThreshold: Float = 0.34
+    var paragraphNoPunctProbThreshold: Float = 0.72
+    var sentenceInsertProbThreshold: Float = 0.88
+    var quoteSingleProbThreshold: Float = 0.82
+    var quoteSpanProbThreshold: Float = 0.80
+
+    private static let singleQuoteTriggers: Set<String> = [
+        "say", "says", "said", "saying", "ask", "asks", "asked", "asking",
+        "reply", "replies", "replied", "replying", "type", "types", "typed", "typing",
+        "message", "messages", "messaged", "messaging", "write", "writes", "wrote", "writing",
+        "click", "clicks", "clicked", "clicking", "select", "selects", "selected", "selecting",
+        "labeled", "labelled", "called", "reads", "shows", "showing", "anything", "noting",
+        "word", "button", "option", "tab", "status", "or",
+    ]
+
+    private static let nonTerminalWords: Set<String> = [
+        "a", "an", "the", "and", "or", "but", "if", "so", "that", "which", "who", "when", "where", "while",
+        "of", "to", "in", "on", "at", "for", "from", "with", "about", "into", "through", "over", "after",
+        "before", "between", "under", "as", "by", "is", "are", "was", "were", "be", "been", "have", "has",
+        "had", "do", "does", "did", "can", "could", "will", "would", "should", "may", "might", "must",
+        "my", "your", "our", "their", "his", "her", "its", "this", "these", "those", "very", "just",
+    ]
+
     var isAvailable: Bool {
+        hasJointModel || hasFDTModel
+    }
+
+    private var hasJointModel: Bool {
+        let dir = Self.jointDirectory
+        return FileManager.default.fileExists(atPath: dir.appendingPathComponent("YapFormatter.mlmodelc").path)
+            && FileManager.default.fileExists(atPath: dir.appendingPathComponent("vocab.txt").path)
+    }
+
+    private var hasFDTModel: Bool {
         let dir = Self.defaultDirectory
         return FileManager.default.fileExists(atPath: dir.appendingPathComponent("FDTDisfluency.mlmodelc").path)
             && FileManager.default.fileExists(atPath: dir.appendingPathComponent("vocab.txt").path)
@@ -30,13 +73,12 @@ final class DisfluencyCleaner: @unchecked Sendable {
         _ = ensureLoaded()
     }
 
-    /// Runs deletion-only disfluency cleanup on `text`. Falls back to `text` unchanged if the model
-    /// is not installed or fails.
+    /// Runs neural disfluency + boundary/paragraph/quote formatting on `text`.
+    /// Falls back to `text` unchanged if no model is installed or inference fails.
     func clean(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, ensureLoaded(), let model else { return text }
 
-        // Preserve explicit paragraph/line breaks by cleaning each non-empty line independently.
         if trimmed.contains("\n") {
             return trimmed
                 .split(separator: "\n", omittingEmptySubsequences: false)
@@ -49,10 +91,233 @@ final class DisfluencyCleaner: @unchecked Sendable {
         return cleanLine(trimmed, model: model)
     }
 
+    private struct WordPrediction {
+        var action: Int = 0
+        var deleteProb: Float = 0
+        var boundaryClass: Int = 0
+        var boundaryProb: Float = 0
+        var paraProb: Float = 0
+        var quoteClass: Int = 0
+        var quoteProb: Float = 0
+    }
+
+    private struct KeptToken {
+        var text: String
+        var pred: WordPrediction
+    }
+
     private func cleanLine(_ line: String, model: MLModel) -> String {
         let words = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard words.count >= 2 else { return line }
 
+        // Chunk long transcripts (>~280 words) with overlap so we never silently stop past 512 tokens.
+        let chunkWords = 280
+        let overlapWords = 32
+        var preds = [WordPrediction](repeating: WordPrediction(), count: words.count)
+
+        var start = 0
+        while start < words.count {
+            let end = min(words.count, start + chunkWords)
+            let slice = Array(words[start..<end])
+            let slicePreds = predictChunk(slice, model: model)
+            let commitFrom = start == 0 ? 0 : overlapWords / 2
+            let commitTo = end == words.count ? slice.count : max(commitFrom, slice.count - overlapWords / 2)
+            for i in commitFrom..<commitTo {
+                preds[start + i] = slicePreds[i]
+            }
+            if end == words.count { break }
+            start = end - overlapWords
+        }
+
+        // Guard against over-deletions: require confident delete probability for joint model,
+        // and never drop "of" after "kind"/"sort".
+        for i in 0..<words.count where preds[i].action == 1 {
+            if isJointModel && preds[i].deleteProb < deleteProbThreshold {
+                preds[i].action = 0
+                continue
+            }
+            if i > 0 {
+                let prev = words[i - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                let cur = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                if cur == "of" && (prev == "kind" || prev == "sort") {
+                    preds[i].action = 0
+                }
+            }
+        }
+
+        // 1) Filter kept words and apply action head (KEEP / DELETE / STRIP_COMMA / CAPITALIZE).
+        var kept: [KeptToken] = []
+        kept.reserveCapacity(words.count)
+        for (i, rawWord) in words.enumerated() {
+            let p = preds[i]
+            switch p.action {
+            case 1:
+                continue
+            case 2:
+                var w = rawWord
+                while w.last == "," { w.removeLast() }
+                if !w.isEmpty { kept.append(KeptToken(text: w, pred: p)) }
+            case 3:
+                if let first = rawWord.first {
+                    kept.append(KeptToken(text: first.uppercased() + rawWord.dropFirst(), pred: p))
+                }
+            default:
+                kept.append(KeptToken(text: rawWord, pred: p))
+            }
+        }
+        guard !kept.isEmpty else { return line }
+
+        // 2) If running the 3-head joint model, apply balanced quotes + missing periods + paragraph breaks.
+        if isJointModel {
+            applyQuotes(&kept)
+            return reconstructWithBoundaries(kept)
+        }
+
+        var result = kept.map(\.text).joined(separator: " ")
+        result = result.replacingOccurrences(of: #" +([,.;:!?])"#, with: "$1", options: .regularExpression)
+        return result
+    }
+
+    private func applyQuotes(_ kept: inout [KeptToken]) {
+        // Never double-quote text that already contains quotation marks.
+        guard !kept.contains(where: { $0.text.contains("\"") }) else { return }
+
+        var i = 0
+        while i < kept.count {
+            let p = kept[i].pred
+            if p.quoteClass == 3 && p.quoteProb >= quoteSingleProbThreshold {
+                let prevBare = i > 0 ? kept[i - 1].text.lowercased().trimmingCharacters(in: .punctuationCharacters) : ""
+                let nextBare = i + 1 < kept.count ? kept[i + 1].text.lowercased().trimmingCharacters(in: .punctuationCharacters) : ""
+                if Self.singleQuoteTriggers.contains(prevBare) || nextBare == "mode" || nextBare == "button" {
+                    kept[i].text = wrapSingleQuote(kept[i].text)
+                }
+                i += 1
+            } else if p.quoteClass == 1 && p.quoteProb >= quoteSpanProbThreshold {
+                // Find balanced closing quote within 1..18 words.
+                let searchEnd = min(kept.count - 1, i + 18)
+                var closeIdx: Int?
+                if i + 1 <= searchEnd {
+                    for j in (i + 1)...searchEnd {
+                        if kept[j].pred.quoteClass == 2 && kept[j].pred.quoteProb >= quoteSpanProbThreshold {
+                            closeIdx = j
+                            break
+                        }
+                        if kept[j].pred.quoteClass == 1 { break }
+                    }
+                }
+                if let end = closeIdx {
+                    kept[i].text = "\"" + kept[i].text
+                    kept[end].text = appendClosingQuote(kept[end].text)
+                    i = end + 1
+                } else {
+                    i += 1
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    private func wrapSingleQuote(_ token: String) -> String {
+        var core = token
+        var trailing = ""
+        while let last = core.last, ".,!?;:".contains(last) {
+            trailing = String(last) + trailing
+            core.removeLast()
+        }
+        guard !core.isEmpty else { return token }
+        return "\"\(core)\"\(trailing)"
+    }
+
+    private func appendClosingQuote(_ token: String) -> String {
+        var core = token
+        var trailing = ""
+        while let last = core.last, ",;:".contains(last) {
+            trailing = String(last) + trailing
+            core.removeLast()
+        }
+        guard !core.isEmpty else { return token }
+        return "\(core)\"\(trailing)"
+    }
+
+    private func reconstructWithBoundaries(_ kept: [KeptToken]) -> String {
+        let totalWords = kept.count
+        let allowParagraphs = totalWords >= paragraphMinTotalWords
+
+        var out = ""
+        var wordsInCurrentParagraph = 0
+        var capitalizeNext = false
+
+        for i in 0..<totalWords {
+            var token = kept[i].text
+            let pred = kept[i].pred
+
+            if capitalizeNext {
+                token = capitalizeFirstLetter(token)
+                capitalizeNext = false
+            }
+
+            if i > 0 && !out.hasSuffix("\n") {
+                out += " "
+            }
+            wordsInCurrentParagraph += 1
+
+            let remaining = totalWords - 1 - i
+            let hasTerminalPunct = token.last.map { ".!?".contains($0) } ?? false
+            let hasAnyPunct = token.last.map { ".,!?;:".contains($0) } ?? false
+            let bareWord = token.lowercased().trimmingCharacters(in: .punctuationCharacters)
+            let isGlueWord = Self.nonTerminalWords.contains(bareWord)
+
+            // 1) Paragraph break (topic shift in long dictations only; never mid-phrase on a glue word)
+            let paraThreshold = hasTerminalPunct ? paragraphProbThreshold : paragraphNoPunctProbThreshold
+            if allowParagraphs,
+                !isGlueWord,
+                remaining >= paragraphMinTailWords,
+                wordsInCurrentParagraph >= paragraphMinWordsPerBlock,
+                pred.paraProb >= paraThreshold
+            {
+                if !hasTerminalPunct {
+                    while let last = token.last, ",;:".contains(last) { token.removeLast() }
+                    token += (pred.boundaryClass == 3 ? "?" : ".")
+                }
+                out += token + "\n\n"
+                wordsInCurrentParagraph = 0
+                capitalizeNext = true
+                continue
+            }
+
+            // 2) Missing sentence end in run-on transcripts (never removes existing ASR punctuation)
+            if !hasAnyPunct,
+                !isGlueWord,
+                remaining >= 1,
+                (pred.boundaryClass == 2 || pred.boundaryClass == 3),
+                pred.boundaryProb >= sentenceInsertProbThreshold
+            {
+                token += (pred.boundaryClass == 3 ? "?" : ".")
+                out += token
+                capitalizeNext = true
+                continue
+            }
+
+            out += token
+        }
+
+        out = out.replacingOccurrences(of: #" +([,.;:!?])"#, with: "$1", options: .regularExpression)
+        return out
+    }
+
+    private func capitalizeFirstLetter(_ token: String) -> String {
+        let chars = Array(token)
+        for idx in chars.indices {
+            if chars[idx].isLetter {
+                let upper = String(chars[idx]).uppercased()
+                return String(chars[..<idx]) + upper + String(chars[(idx + 1)...])
+            }
+        }
+        return token
+    }
+
+    private func predictChunk(_ words: [String], model: MLModel) -> [WordPrediction] {
         var tokenIDs: [Int32] = [clsID]
         var wordIDs: [Int?] = [nil]
 
@@ -68,13 +333,13 @@ final class DisfluencyCleaner: @unchecked Sendable {
         wordIDs.append(nil)
 
         let seqLen = tokenIDs.count
-        guard seqLen >= 2 else { return line }
+        guard seqLen >= 2 else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
 
         guard
             let idsArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
             let maskArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32),
             let posArray = try? MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
-        else { return line }
+        else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
 
         let idsPtr = idsArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
         let maskPtr = maskArray.dataPointer.bindMemory(to: Int32.self, capacity: seqLen)
@@ -91,55 +356,79 @@ final class DisfluencyCleaner: @unchecked Sendable {
                 "attention_mask": MLFeatureValue(multiArray: maskArray),
                 "position_ids": MLFeatureValue(multiArray: posArray),
             ]),
-            let out = try? model.prediction(from: provider),
-            let logits = out.featureValue(for: "logits")?.multiArrayValue
-        else { return line }
+            let out = try? model.prediction(from: provider)
+        else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
 
-        // Shape is [1, seqLen, 4]. Take first subword prediction per word (matching HF word_ids).
-        var labels = [Int](repeating: 0, count: words.count)
+        let actionLogits = (out.featureValue(for: "action_logits") ?? out.featureValue(for: "logits"))?.multiArrayValue
+        guard let actionLogits else { return [WordPrediction](repeating: WordPrediction(), count: words.count) }
+        let boundaryLogits = out.featureValue(for: "boundary_logits")?.multiArrayValue
+        let quoteLogits = out.featureValue(for: "quote_logits")?.multiArrayValue
+
+        var preds = [WordPrediction](repeating: WordPrediction(), count: words.count)
         var seen = [Bool](repeating: false, count: words.count)
-        let strideSeq = logits.strides[1].intValue
-        let strideClass = logits.strides[2].intValue
+        let aStrideSeq = actionLogits.strides[1].intValue
+        let aStrideCls = actionLogits.strides[2].intValue
+        let bStrideSeq = boundaryLogits?.strides[1].intValue ?? 0
+        let bStrideCls = boundaryLogits?.strides[2].intValue ?? 0
+        let qStrideSeq = quoteLogits?.strides[1].intValue ?? 0
+        let qStrideCls = quoteLogits?.strides[2].intValue ?? 0
 
         for ti in 0..<seqLen {
             guard let wid = wordIDs[ti], !seen[wid] else { continue }
             seen[wid] = true
-            let base = ti * strideSeq
-            var bestClass = 0
-            var bestVal = -Float.infinity
-            for c in 0..<4 {
-                let v = value(in: logits, at: base + c * strideClass)
-                if v > bestVal {
-                    bestVal = v
-                    bestClass = c
-                }
-            }
-            labels[wid] = bestClass
-        }
 
-        // Reconstruct: 0 = KEEP, 1 = DELETE, 2 = KEEP_STRIP_COMMA, 3 = KEEP_CAPITALIZE
-        var kept: [String] = []
-        kept.reserveCapacity(words.count)
-        for (i, rawWord) in words.enumerated() {
-            switch labels[i] {
-            case 1:
-                continue
-            case 2:
-                var w = rawWord
-                while w.last == "," { w.removeLast() }
-                if !w.isEmpty { kept.append(w) }
-            case 3:
-                if let first = rawWord.first {
-                    kept.append(first.uppercased() + rawWord.dropFirst())
-                }
-            default:
-                kept.append(rawWord)
+            var pred = WordPrediction()
+            let aProbs = softmaxProbs(actionLogits, base: ti * aStrideSeq, stride: aStrideCls, count: 4)
+            var aBest = 0
+            for c in 1..<4 where aProbs[c] > aProbs[aBest] { aBest = c }
+            pred.action = aBest
+            pred.deleteProb = aProbs[1]
+
+            if let boundaryLogits {
+                let probs = softmaxProbs(boundaryLogits, base: ti * bStrideSeq, stride: bStrideCls, count: 5)
+                var bestIdx = 0
+                for c in 1..<5 where probs[c] > probs[bestIdx] { bestIdx = c }
+                pred.boundaryClass = bestIdx
+                pred.boundaryProb = probs[bestIdx]
+                pred.paraProb = probs[4]
             }
+
+            if let quoteLogits {
+                let (qBest, qProb) = softmaxArgmax(quoteLogits, base: ti * qStrideSeq, stride: qStrideCls, count: 4)
+                pred.quoteClass = qBest
+                pred.quoteProb = qProb
+            }
+
+            preds[wid] = pred
         }
-        guard !kept.isEmpty else { return line }
-        var result = kept.joined(separator: " ")
-        result = result.replacingOccurrences(of: #" +([,.;:!?])"#, with: "$1", options: .regularExpression)
-        return result
+        return preds
+    }
+
+    private func softmaxProbs(_ array: MLMultiArray, base: Int, stride: Int, count: Int) -> [Float] {
+        var vals = [Float](repeating: 0, count: count)
+        var maxV: Float = -.infinity
+        for c in 0..<count {
+            let v = value(in: array, at: base + c * stride)
+            vals[c] = v
+            if v > maxV { maxV = v }
+        }
+        var sum: Float = 0
+        for c in 0..<count {
+            let e = exp(vals[c] - maxV)
+            vals[c] = e
+            sum += e
+        }
+        if sum > 0 {
+            for c in 0..<count { vals[c] /= sum }
+        }
+        return vals
+    }
+
+    private func softmaxArgmax(_ array: MLMultiArray, base: Int, stride: Int, count: Int) -> (Int, Float) {
+        let probs = softmaxProbs(array, base: base, stride: stride, count: count)
+        var best = 0
+        for c in 1..<count where probs[c] > probs[best] { best = c }
+        return (best, probs[best])
     }
 
     private func value(in array: MLMultiArray, at offset: Int) -> Float {
@@ -161,9 +450,23 @@ final class DisfluencyCleaner: @unchecked Sendable {
         if loaded { return model != nil }
         loaded = true
 
-        let dir = Self.defaultDirectory
-        let modelURL = dir.appendingPathComponent("FDTDisfluency.mlmodelc")
-        let vocabURL = dir.appendingPathComponent("vocab.txt")
+        let chosenDir: URL
+        let modelFile: String
+        let joint: Bool
+        if hasJointModel {
+            chosenDir = Self.jointDirectory
+            modelFile = "YapFormatter.mlmodelc"
+            joint = true
+        } else if hasFDTModel {
+            chosenDir = Self.defaultDirectory
+            modelFile = "FDTDisfluency.mlmodelc"
+            joint = false
+        } else {
+            return false
+        }
+
+        let modelURL = chosenDir.appendingPathComponent(modelFile)
+        let vocabURL = chosenDir.appendingPathComponent("vocab.txt")
         guard
             FileManager.default.fileExists(atPath: modelURL.path),
             let vocabText = try? String(contentsOf: vocabURL, encoding: .utf8)
@@ -185,6 +488,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
         let config = MLModelConfiguration()
         config.computeUnits = .all
         self.model = try? MLModel(contentsOf: modelURL, configuration: config)
+        self.isJointModel = joint && (self.model != nil)
         return self.model != nil
     }
 

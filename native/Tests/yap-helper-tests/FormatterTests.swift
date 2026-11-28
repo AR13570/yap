@@ -225,6 +225,30 @@ final class FormatterTests: XCTestCase {
         assertFormats("I have seven apples and twenty eight pears.", "I have seven apples and twenty eight pears.")
     }
 
+    func testSelfCorrectionNotIMean() {
+        assertFormats("Please sync and update the, not sync, I mean just update the proxy.",
+                      "Please just update the proxy.")
+    }
+
+    func testSpokenSlashPaths() {
+        assertFormats("Check the slash pricing page and slash settings tab.",
+                      "Check the /pricing page and /settings tab.")
+        // Ordinary "slash" without a route/page noun stays untouched.
+        assertFormats("We should slash costs this quarter.", "We should slash costs this quarter.")
+    }
+
+    func testIndefiniteArticleAgreement() {
+        assertFormats("It is a external service with a opt-in flow and a user token.",
+                      "It is an external service with an opt-in flow and a user token.")
+    }
+
+    func testConsistentAcronymsWithinNote() {
+        assertFormats("Your IMAI should approve it, because the web version of your IMI knows it is online.",
+                      "Your IMAI should approve it, because the web version of your IMAI knows it is online.")
+        // Common acronyms like API and APP must never be collapsed into each other.
+        assertFormats("Check the API and the APP logs.", "Check the API and the APP logs.")
+    }
+
     func testIsFastEnoughToIgnore() {
         let text = String(repeating: "Um, so the the plan is, uh, simple. First, we build. Second, we ship. ", count: 4)
         let started = Date()
