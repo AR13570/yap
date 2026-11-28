@@ -134,7 +134,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
         }
 
         // Guard against over-deletions: require confident delete probability for joint model,
-        // and never break "kind of" / "sort of" into a stray "of" or "kind".
+        // and never break fixed 2-word pairs ("kind of", "sort of", "I mean", "you know") in half.
         for i in 0..<words.count where preds[i].action == 1 {
             if isJointModel && preds[i].deleteProb < deleteProbThreshold {
                 preds[i].action = 0
@@ -154,6 +154,23 @@ final class DisfluencyCleaner: @unchecked Sendable {
                     preds[i].action = 0
                     continue
                 }
+                // "I mean" / "you know": delete BOTH words together or keep BOTH (never leave "Mean, ...").
+                if (cur == "i" && next == "mean") || (cur == "you" && next == "know") {
+                    if preds[i + 1].action == 1 || preds[i + 1].deleteProb >= 0.35 {
+                        preds[i + 1].action = 1
+                    } else {
+                        preds[i].action = 0
+                    }
+                    continue
+                }
+            }
+        }
+        // Second pass: never delete "mean" after kept "I", or "know" after kept "you".
+        for i in 1..<words.count where preds[i].action == 1 {
+            let prev = words[i - 1].lowercased().trimmingCharacters(in: .punctuationCharacters)
+            let cur = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
+            if ((prev == "i" && cur == "mean") || (prev == "you" && cur == "know")) && preds[i - 1].action != 1 {
+                preds[i].action = 0
             }
         }
 

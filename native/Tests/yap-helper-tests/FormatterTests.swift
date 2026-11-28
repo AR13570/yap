@@ -278,6 +278,40 @@ final class FormatterTests: XCTestCase {
         XCTAssertTrue(ScreenContext.supportsInlineCode(bundleIdentifier: "com.microsoft.VSCode"))
         XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "com.apple.MobileSMS"))
         XCTAssertFalse(ScreenContext.supportsInlineCode(bundleIdentifier: "net.whatsapp.WhatsApp"))
+        // Arbitrary dotted names/typos must NOT be backticked.
+        XCTAssertEqual(Formatter.formatInlineCode("Raj.fps"), "Raj.fps")
+    }
+
+    func testSpokenEmailsAndSelfCorrectionAndBrands() {
+        assertFormats("Raj.fps 2000 at gmail.com.", "raj.fps2000@gmail.com")
+        assertFormats("My email is raj dot fps 2000 at gmail dot com.", "My email is raj.fps2000@gmail.com.")
+        assertFormats("Send it to r at raj dot how.", "Send it to r@raj.how.")
+        assertFormats("Keel, I mean Klee, is presenting a form button.", "Klee is presenting a form button.")
+        assertFormats("Switch from Open router to Open AI and Git hub.", "Switch from OpenRouter to OpenAI and GitHub.")
+        // Ordinary "at" sentences stay untouched.
+        assertFormats("Meet me at 2000 tomorrow.", "Meet me at 2000 tomorrow.")
+    }
+
+    func testSpokenFilePathsSnapToScreenAndBacktick() {
+        let screen = ScreenVocabulary(
+            texts: ["yap/native/Tests/yap-helper-tests/FormatterTests.swift"],
+            always: [],
+            supportsInlineCode: true)
+        XCTAssertEqual(
+            Dictation.text(
+                from: "Test slash yap-helper test slash formatter test dot swift",
+                format: true, useFDT: false, screen: screen),
+            "`Tests/yap-helper-tests/FormatterTests.swift`")
+        XCTAssertEqual(
+            Dictation.text(
+                from: "Check formatter test dot swift please.",
+                format: true, useFDT: false, screen: screen),
+            "Check `FormatterTests.swift` please.")
+        XCTAssertEqual(
+            Dictation.text(
+                from: "Raj.fps 2000 at gmail.com.",
+                format: true, useFDT: false, screen: screen),
+            "raj.fps2000@gmail.com")
     }
 
     func testIsFastEnoughToIgnore() {

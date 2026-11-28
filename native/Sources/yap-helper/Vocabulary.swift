@@ -60,6 +60,138 @@ enum Vocabulary {
 
     /// Ticket and issue keys such as RE-727, ENG-4521 or PR42.
     private static let identifier = try! NSRegularExpression(pattern: #"\b[A-Za-z]{2,10}[-_]?[0-9]{1,7}\b"#)
+    /// File paths on screen (`yap/native/Tests/yap-helper-tests/FormatterTests.swift`, `src/app.tsx`)
+    /// and standalone code filenames (`FormatterTests.swift`, `package.json`).
+    private static let screenFilePath = try! NSRegularExpression(
+        pattern: #"(?:~/)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,10}\b"#)
+    private static let screenCodeFilename = try! NSRegularExpression(
+        pattern: #"\b[A-Za-z][A-Za-z0-9_-]*\.(?:swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|env|plist|dmg|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock)\b"#)
+    /// Spoken path candidate in transcript (segments separated by `/`, allowing spaces inside ASR-split segments).
+    private static let spokenPathSpan = try! NSRegularExpression(
+        pattern: #"\b[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)?(?:/[A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_.-]+)?)+(?:\.[A-Za-z0-9]{1,10})?\b"#)
+    /// Standalone filename candidate with optional preceding word split by ASR (`formatter test.swift`).
+    private static let spokenFileSpan = try! NSRegularExpression(
+        pattern: #"\b(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[A-Za-z][A-Za-z0-9_-]*\.(?:swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|rb|java|kt|cpp|hpp|json|jsonl|yaml|yml|toml|md|mdx|sh|zsh|bash|css|scss|html|sql|env|plist|dmg|txt|csv|xml|vue|svelte|prisma|graphql|proto|lock)\b"#)
+
+    /// Extracts file paths, all of their trailing sub-paths, and standalone code filenames visible on screen.
+    static func filePaths(in texts: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        func add(_ path: String) {
+            guard seen.insert(path).inserted else { return }
+            result.append(path)
+        }
+        for text in texts {
+            let full = NSRange(text.startIndex..., in: text)
+            for match in screenFilePath.matches(in: text, range: full) {
+                guard let range = Range(match.range, in: text) else { continue }
+                let path = String(text[range])
+                // Skip URLs (`https://...` already excluded by `:`, guard domains like `github.com/user/repo.git` only if valid).
+                add(path)
+                let parts = path.split(separator: "/").map(String.init)
+                if parts.count >= 2 {
+                    for start in 1..<parts.count {
+                        add(parts[start...].joined(separator: "/"))
+                    }
+                }
+            }
+            for match in screenCodeFilename.matches(in: text, range: full) {
+                guard let range = Range(match.range, in: text) else { continue }
+                add(String(text[range]))
+            }
+        }
+        // Longest paths first so fuller matches win over shorter basenames.
+        return result.sorted { $0.count > $1.count }
+    }
+
+    /// Snaps spoken file paths (`Test/yap-helper test/formatter test.swift`) and split filenames
+    /// (`formatter test.swift`) to exact file paths/names visible on screen (`Tests/yap-helper-tests/FormatterTests.swift`).
+    static func snapPaths(_ text: String, to paths: [String]) -> String {
+        guard !paths.isEmpty else { return text }
+        struct PathTarget {
+            let raw: String
+            let segments: [String]
+            let norm: [UInt8]
+            let lastNorm: [UInt8]
+            let ext: String
+        }
+        let targets: [PathTarget] = paths.map { p in
+            let segs = p.split(separator: "/").map(String.init)
+            let last = segs.last ?? p
+            let ext = last.split(separator: ".").last.map { $0.lowercased() } ?? ""
+            return PathTarget(
+                raw: p,
+                segments: segs,
+                norm: normalized(p),
+                lastNorm: normalized(last),
+                ext: ext
+            )
+        }
+        let slashTargets = targets.filter { $0.segments.count >= 2 }
+        let fileTargets = targets.filter { $0.segments.count == 1 }
+        var scratch = DistanceScratch()
+        var out = text
+
+        // 1) Snap multi-segment slash paths first.
+        if !slashTargets.isEmpty {
+            let matches = spokenPathSpan.matches(in: out, range: NSRange(out.startIndex..., in: out))
+            for match in matches.reversed() {
+                guard let range = Range(match.range, in: out) else { continue }
+                let surface = String(out[range])
+                let segs = surface.split(separator: "/").map(String.init)
+                guard segs.count >= 2 else { continue }
+                let last = segs.last ?? ""
+                let hasExt = last.contains(".")
+                let ext = hasExt ? (last.split(separator: ".").last.map { $0.lowercased() } ?? "") : ""
+                let surfaceNorm = normalized(surface)
+                let lastNorm = normalized(last)
+
+                var bestTarget: PathTarget?
+                var bestScore: Double = 0.78
+                for target in slashTargets where target.segments.count == segs.count {
+                    if hasExt && target.ext != ext { continue }
+                    let score = similarity(surfaceNorm, target.norm, scratch: &scratch)
+                    guard score >= bestScore else { continue }
+                    let lastScore = similarity(lastNorm, target.lastNorm, scratch: &scratch)
+                    guard lastScore >= 0.72 else { continue }
+                    bestScore = score
+                    bestTarget = target
+                }
+                if let best = bestTarget, surface != best.raw {
+                    out.replaceSubrange(range, with: best.raw)
+                }
+            }
+        }
+
+        // 2) Snap standalone split filenames ("formatter test.swift" -> "FormatterTests.swift").
+        if !fileTargets.isEmpty {
+            let matches = spokenFileSpan.matches(in: out, range: NSRange(out.startIndex..., in: out))
+            for match in matches.reversed() {
+                guard let range = Range(match.range, in: out) else { continue }
+                // Skip if immediately preceded by `/` (already part of a slash path).
+                if range.lowerBound > out.startIndex, out[out.index(before: range.lowerBound)] == "/" { continue }
+                let surface = String(out[range])
+                let ext = surface.split(separator: ".").last.map { $0.lowercased() } ?? ""
+                let surfaceNorm = normalized(surface)
+
+                // Try full span first ("formatter test.swift"), then just the last token ("test.swift").
+                var bestTarget: PathTarget?
+                var bestScore: Double = 0.80
+                for target in fileTargets where target.ext == ext {
+                    let score = similarity(surfaceNorm, target.norm, scratch: &scratch)
+                    if score >= bestScore {
+                        bestScore = score
+                        bestTarget = target
+                    }
+                }
+                if let best = bestTarget, surface != best.raw {
+                    out.replaceSubrange(range, with: best.raw)
+                }
+            }
+        }
+
+        return out
+    }
     /// Inline code spans already backticked on screen (`yap logs`, `DisfluencyCleaner`, `edit_logits`).
     private static let screenBacktick = try! NSRegularExpression(pattern: #"`([^`\n]{2,48})`"#)
 
@@ -422,6 +554,10 @@ enum Vocabulary {
         let closeness = similarity(normalized(heardWords.joined()), screenKey)
         let heardOrdinary = heardWords.allSatisfy(isEveryday)
         let screenOrdinary = screenWords.allSatisfy(isEveryday)
+        // Never turn a short everyday single word ("is", "in", "to", "at") into a screen term ("iOS").
+        if heardWords.count == 1 && heardOrdinary && heardWords[0].count <= 3 {
+            return false
+        }
         if heardOrdinary && screenOrdinary {
             return heardWords.count > 1 && heardWords.count == screenWords.count && closeness >= 0.6
         }

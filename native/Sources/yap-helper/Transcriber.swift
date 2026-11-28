@@ -367,6 +367,8 @@ struct ScreenVocabulary: Sendable {
     var identifiers: [String]
     /// Every short phrase on screen by sound, so "Yeah, plugs" can become "yap logs".
     var phrases: Vocabulary.PhraseIndex
+    /// File paths and code filenames visible on screen (`Tests/yap-helper-tests/FormatterTests.swift`).
+    var filePaths: [String]
     /// Code tokens/commands that appeared inside backticks on screen.
     var codeTokens: Set<String>
     /// Whether the active app renders/expects Markdown inline code backticks.
@@ -378,6 +380,7 @@ struct ScreenVocabulary: Sendable {
         terms = Vocabulary.terms(in: texts, always: always)
         identifiers = Vocabulary.identifiers(in: texts)
         phrases = Vocabulary.phraseIndex(from: texts + always)
+        filePaths = Vocabulary.filePaths(in: texts)
         codeTokens = Vocabulary.codeTokens(in: texts)
         self.supportsInlineCode = supportsInlineCode
     }
@@ -403,6 +406,7 @@ enum Dictation {
             text = Vocabulary.unifyWithinNote(text)
         }
         if let screen {
+            text = Vocabulary.snapPaths(text, to: screen.filePaths)
             text = Vocabulary.snap(text, to: screen.identifiers + screen.terms)
             text = Vocabulary.soundAlike(text, phrases: screen.phrases)
         }
