@@ -49,6 +49,28 @@ struct HotkeySpec {
         "f16": 106, "f17": 64, "f18": 79, "f19": 80, "f20": 90,
     ]
 
+    /// Maps a virtual key code back to its canonical token for the hotkey recorder UI.
+    static func keyToken(for keyCode: UInt16) -> String? {
+        let target = Int64(keyCode)
+        return keys.first(where: { $0.value == target })?.key
+    }
+
+    /// Maps a single modifier-key press (keyCode from NSEvent.flagsChanged) to a canonical modifier token.
+    static func modifierToken(for keyCode: UInt16) -> String? {
+        switch keyCode {
+        case 63: return "fn"
+        case 59: return "left_control"
+        case 62: return "right_control"
+        case 58: return "left_option"
+        case 61: return "right_option"
+        case 55: return "left_command"
+        case 54: return "right_command"
+        case 56: return "left_shift"
+        case 60: return "right_shift"
+        default: return nil
+        }
+    }
+
     /// How the hotkey is written in menus: "fn", "Right ⌥", "⌃⌥Space".
     var displayName: String {
         let symbols: [String: String] = [

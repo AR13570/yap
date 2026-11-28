@@ -3,13 +3,18 @@ import FluidAudio
 import Foundation
 
 enum ModelID: String, CaseIterable {
+    case fluidPro = "fluid-speech-pro"
     case v2 = "parakeet-v2"
     case v3 = "parakeet-v3"
     case ultra = "parakeet-ultra"
     case unified = "parakeet-unified"
 
+    static let fluidProDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/FluidAudio/Models/fluid-speech-pro-coreml", isDirectory: true)
+
     var displayName: String {
         switch self {
+        case .fluidPro: return "Fluid Speech Pro"
         case .v2: return "Parakeet v2"
         case .v3: return "Parakeet v3"
         case .ultra: return "Parakeet Ultra"
@@ -19,15 +24,51 @@ enum ModelID: String, CaseIterable {
 
     var summary: String {
         switch self {
-        case .v2: return "English only. Most accurate and fastest for English"
+        case .fluidPro: return "25 European languages. #1 open model under 1B (6.06 WER), highest accuracy"
+        case .v2: return "English only. Fast and accurate for English"
         case .v3: return "25 European languages"
         case .ultra: return "25 European languages. Post-trained v3, more accurate at the same speed"
         case .unified: return "English only, FastConformer-RNNT with punctuation and capitalization"
         }
     }
 
+    var languages: String {
+        switch self {
+        case .v2, .unified: return "English"
+        case .fluidPro, .v3, .ultra: return "25 European languages"
+        }
+    }
+
+    var downloadSize: String {
+        switch self {
+        case .fluidPro: return "~652 MB"
+        case .v2: return "~450 MB"
+        case .v3: return "~480 MB"
+        case .ultra: return "~630 MB"
+        case .unified: return "~600 MB"
+        }
+    }
+
+    var isCached: Bool {
+        if self == .fluidPro {
+            let dir = Self.fluidProDirectory
+            return FileManager.default.fileExists(atPath: dir.appendingPathComponent("Encoder.mlmodelc").path)
+                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("Decoder.mlmodelc").path)
+                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("JointDecision.mlmodelc").path)
+                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("Preprocessor.mlmodelc").path)
+                && FileManager.default.fileExists(atPath: dir.appendingPathComponent("parakeet_v3_vocab.json").path)
+        }
+        if let version = tdtVersion {
+            return AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: version), version: version)
+        } else {
+            let directory = MLModelConfigurationUtils.defaultModelsDirectory(for: .parakeetUnified)
+            return FileManager.default.fileExists(atPath: directory.path)
+        }
+    }
+
     fileprivate var tdtVersion: AsrModelVersion? {
         switch self {
+        case .fluidPro: return nil
         case .v2: return .v2
         case .v3: return .v3
         case .ultra: return .ultra
@@ -70,13 +111,7 @@ actor Transcriber {
     /// Downloads the model on first use (a few hundred MB), then loads and warms it.
     func load(progress: (@Sendable (String) -> Void)? = nil) async throws {
         // FluidAudio reports progress even when everything is cached; only relay it for real downloads.
-        let cached: Bool
-        if let version = model.tdtVersion {
-            cached = AsrModels.modelsExist(at: AsrModels.defaultCacheDirectory(for: version), version: version)
-        } else {
-            let directory = MLModelConfigurationUtils.defaultModelsDirectory(for: .parakeetUnified)
-            cached = FileManager.default.fileExists(atPath: directory.path)
-        }
+        let cached = model.isCached
         let filter = ProgressFilter()
         let handler: ProgressHandler = { update in
             guard !cached else { return }
@@ -89,7 +124,18 @@ actor Transcriber {
             if filter.isNew(message) { progress?(message) }
         }
 
-        if let version = model.tdtVersion {
+        if model == .fluidPro {
+            let dir = ModelID.fluidProDirectory
+            if !model.isCached {
+                progress?("downloading model")
+                try await Self.downloadFluidPro(to: dir)
+            }
+            progress?("optimizing model")
+            let models = try Self.loadFluidProModels(from: dir, encoderComputeUnits: compute.coreML)
+            let manager = AsrManager(config: .default)
+            try await manager.loadModels(models)
+            tdt = manager
+        } else if let version = model.tdtVersion {
             let models = try await AsrModels.downloadAndLoad(
                 version: version, encoderComputeUnits: compute.coreML, progressHandler: handler)
             let manager = AsrManager(config: .default)
@@ -103,6 +149,68 @@ actor Transcriber {
 
         // The first prediction pays for Core ML specialization; spend it here, not on a real take.
         _ = try? await transcribe([Float](repeating: 0, count: Transcriber.minimumSamples))
+    }
+
+    private static func loadFluidProModels(from dir: URL, encoderComputeUnits: MLComputeUnits) throws -> AsrModels {
+        let preConfig = MLModelConfiguration()
+        preConfig.computeUnits = .cpuOnly
+        let encConfig = MLModelConfiguration()
+        encConfig.computeUnits = encoderComputeUnits
+        let decConfig = MLModelConfiguration()
+        decConfig.computeUnits = .cpuAndNeuralEngine
+
+        let preprocessor = try MLModel(contentsOf: dir.appendingPathComponent("Preprocessor.mlmodelc"), configuration: preConfig)
+        let encoder = try MLModel(contentsOf: dir.appendingPathComponent("Encoder.mlmodelc"), configuration: encConfig)
+        let decoder = try MLModel(contentsOf: dir.appendingPathComponent("Decoder.mlmodelc"), configuration: decConfig)
+        let joint = try MLModel(contentsOf: dir.appendingPathComponent("JointDecision.mlmodelc"), configuration: decConfig)
+
+        let vocabData = try Data(contentsOf: dir.appendingPathComponent("parakeet_v3_vocab.json"))
+        let rawVocab = try JSONDecoder().decode([String: String].self, from: vocabData)
+        var vocabulary: [Int: String] = [:]
+        vocabulary.reserveCapacity(rawVocab.count)
+        for (k, v) in rawVocab {
+            if let id = Int(k) { vocabulary[id] = v }
+        }
+        return AsrModels(
+            encoder: encoder, preprocessor: preprocessor, decoder: decoder, joint: joint,
+            configuration: decConfig, vocabulary: vocabulary, version: .v3)
+    }
+
+    private static func downloadFluidPro(to dir: URL) async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let files = [
+            "config.json",
+            "parakeet_v3_vocab.json",
+            "Preprocessor.mlmodelc/coremldata.bin",
+            "Preprocessor.mlmodelc/metadata.json",
+            "Preprocessor.mlmodelc/model.mil",
+            "Preprocessor.mlmodelc/weights/weight.bin",
+            "Encoder.mlmodelc/coremldata.bin",
+            "Encoder.mlmodelc/metadata.json",
+            "Encoder.mlmodelc/model.mil",
+            "Encoder.mlmodelc/weights/weight.bin",
+            "Decoder.mlmodelc/coremldata.bin",
+            "Decoder.mlmodelc/metadata.json",
+            "Decoder.mlmodelc/model.mil",
+            "Decoder.mlmodelc/weights/weight.bin",
+            "JointDecision.mlmodelc/coremldata.bin",
+            "JointDecision.mlmodelc/metadata.json",
+            "JointDecision.mlmodelc/model.mil",
+            "JointDecision.mlmodelc/weights/weight.bin",
+        ]
+        let base = "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml/resolve/main/"
+        for rel in files {
+            let dest = dir.appendingPathComponent(rel)
+            if FileManager.default.fileExists(atPath: dest.path) { continue }
+            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard let url = URL(string: base + rel) else { continue }
+            let (tmp, response) = try await URLSession.shared.download(from: url)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                throw NSError(domain: "Yap", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "Failed to download \(rel) (HTTP \(http.statusCode))"])
+            }
+            try? FileManager.default.removeItem(at: dest)
+            try FileManager.default.moveItem(at: tmp, to: dest)
+        }
     }
 
     /// Runs a throwaway inference. The Neural Engine and CPU clock down after a few idle
@@ -148,6 +256,16 @@ actor Transcriber {
 
     // MARK: - Transcription
 
+    /// The last take's audio check, which keeps running after a take that did not need it.
+    private var audioCheck: Task<Void, Never>?
+
+    /// Waits for work left over from the last take. Dictation never calls this, since takes are
+    /// seconds apart; measuring many takes back to back does, so each one starts on an idle machine.
+    func settle() async {
+        await audioCheck?.value
+        audioCheck = nil
+    }
+
     struct Transcript: Sendable {
         var text: String
         /// Words replaced by vocabulary terms.
@@ -178,6 +296,7 @@ actor Transcriber {
                     try? await plan.spotter.spotKeywordsWithLogProbs(audioSamples: audio, customVocabulary: plan.context)
                 }
             }
+            audioCheck = spotting.map { spotting in Task { _ = await spotting.value } }
             var state = TdtDecoderState.make(decoderLayers: await tdt.decoderLayerCount)
             let result = try await tdt.transcribe(samples, decoderState: &state)
             transcript.text = result.text
@@ -238,4 +357,41 @@ struct VocabularyPlan: Sendable {
     let spotter: CtcKeywordSpotter
     let rescorer: VocabularyRescorer
     let sizeConfig: ContextBiasingConstants.VocabSizeConfig
+}
+
+/// What was read from the screen for one take.
+struct ScreenVocabulary: Sendable {
+    /// Unusual words, checked against the audio when the transcript has a near miss.
+    var terms: [String]
+    /// Keys such as RE-727, matched by their letters and digits.
+    var identifiers: [String]
+    /// Every short phrase on screen by sound, so "Yeah, plugs" can become "yap logs".
+    var phrases: Vocabulary.PhraseIndex
+    var plan: VocabularyPlan?
+
+    /// `texts` is what is on screen; `always` are the words the user always wants listened for.
+    init(texts: [String], always: [String]) {
+        terms = Vocabulary.terms(in: texts, always: always)
+        identifiers = Vocabulary.identifiers(in: texts)
+        phrases = Vocabulary.phraseIndex(from: texts + always)
+    }
+}
+
+/// The text steps every take goes through after the model, shared by the app and the CLI so
+/// that what is measured is what is pasted.
+enum Dictation {
+    static func text(from transcript: String, format: Bool, useFDT: Bool = true, screen: ScreenVocabulary?) -> String {
+        var text = transcript
+        if format {
+            if useFDT && DisfluencyCleaner.shared.isAvailable {
+                text = DisfluencyCleaner.shared.clean(text)
+            }
+            text = Formatter.format(text)
+        }
+        if let screen {
+            text = Vocabulary.snap(text, to: screen.identifiers + screen.terms)
+            text = Vocabulary.soundAlike(text, phrases: screen.phrases)
+        }
+        return text
+    }
 }

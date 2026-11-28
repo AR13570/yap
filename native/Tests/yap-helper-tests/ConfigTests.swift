@@ -20,6 +20,64 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(off / idle, 0.4, accuracy: 0.05)
     }
 
+    func testConfigSaveAndLoadRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let file = tempDir.appendingPathComponent("config.json")
+
+        var original = Config()
+        original.hotkey = "right_option"
+        original.mode = .toggle
+        original.model = ModelID.ultra.rawValue
+        original.paste = .clipboard
+        original.vocabulary = ["Supabase", "FluidAudio"]
+        original.replacements = ["clod code": "Claude Code"]
+        original.sendApps = ["com.tinyspeck.slackmacgap"]
+        original.save(to: file)
+
+        let loaded = Config.load(from: file)
+        XCTAssertEqual(loaded, original)
+    }
+
+    func testHistoryAppendEntriesAndClear() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let file = tempDir.appendingPathComponent("history.jsonl")
+
+        History.append(text: "First dictation.", raw: "um first dictation", audioSeconds: 2.1, transcribeMs: 42, delivery: "pasted", to: file)
+        History.append(text: "Second dictation.", raw: "Second dictation.", audioSeconds: 1.5, transcribeMs: 38, delivery: "copied", to: file)
+
+        let entries = History.entries(from: file)
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries[0].text, "Second dictation.")
+        XCTAssertNil(entries[0].raw)
+        XCTAssertEqual(entries[0].delivery, "copied")
+        XCTAssertEqual(entries[1].text, "First dictation.")
+        XCTAssertEqual(entries[1].raw, "um first dictation")
+
+        History.clear(at: file)
+        XCTAssertTrue(History.entries(from: file).isEmpty)
+    }
+
+    func testHotkeyReverseTokenLookups() {
+        XCTAssertEqual(HotkeySpec.modifierToken(for: 63), "fn")
+        XCTAssertEqual(HotkeySpec.modifierToken(for: 61), "right_option")
+        XCTAssertEqual(HotkeySpec.keyToken(for: 49), "space")
+        XCTAssertEqual(HotkeySpec.keyToken(for: 79), "f18")
+    }
+
+    func testDisfluencyCleanerRemovesFillerLikeWithoutInventingWords() throws {
+        guard DisfluencyCleaner.shared.isAvailable else {
+            throw XCTSkip("FDT Core ML model not installed")
+        }
+        let cleaned = DisfluencyCleaner.shared.clean("I'm imagining, like, a way where the a creator can start a chat.")
+        XCTAssertFalse(cleaned.lowercased().contains("like"))
+        XCTAssertTrue(cleaned.contains("creator"))
+        // Real non-filler "like" is preserved
+        let preserved = DisfluencyCleaner.shared.clean("I like pizza.")
+        XCTAssertEqual(preserved, "I like pizza.")
+    }
+
     private func decode(_ json: String) throws -> Config {
         try JSONDecoder().decode(Config.self, from: Data(json.utf8))
     }

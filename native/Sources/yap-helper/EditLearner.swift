@@ -1,0 +1,367 @@
+import AppKit
+import ApplicationServices
+import Foundation
+
+/// Watches the focused text field briefly after Yap pastes a dictation. When the user fixes a
+/// misheard word or name (e.g. "Ania" → "Anya", "IMEI" → "IMAI", "super base" → "Supabase"),
+/// extracts the high-confidence correction and promotes it into Yap's vocabulary & replacements.
+///
+/// Privacy & safety:
+/// - Only inspects the single focused field that received Yap's paste, for at most 15 seconds.
+/// - Never logs keystrokes and never stores raw field contents.
+/// - Rejects meaning changes ("five" → "six"), whole-sentence rewrites, and stop-word overrides.
+struct LearnedCorrection: Equatable {
+    let wrong: String
+    let right: String
+    /// True when `right` is a proper/unusual term (name, product, acronym) that can be promoted on
+    /// the first correction and added to acoustic vocabulary. Everyday words require 2 sightings.
+    let isUnusualTerm: Bool
+}
+
+enum EditDiff {
+    private static let stopWords: Set<String> = [
+        "a", "an", "the", "to", "of", "in", "is", "it", "on", "or", "and", "for", "be", "do", "go", "so",
+        "no", "my", "we", "he", "me", "at", "by", "as", "if", "up", "us", "you", "are", "was", "not", "but",
+        "can", "had", "has", "her", "him", "his", "how", "its", "our", "out", "she", "too", "use", "who",
+        "all", "any", "one", "two", "this", "that", "with", "from", "they", "have", "been", "will", "just",
+        "like", "what", "when", "your", "were", "then", "than", "into", "also", "more", "some", "them",
+        "here", "there", "where", "which", "would", "could", "should", "about", "their", "these", "those",
+    ]
+
+    /// Extracts the edited version of `pasted` from `fieldAfter`, using `prefix` and `suffix`
+    /// captured right around the paste site. Returns nil if the pasted text was cleared or sent.
+    static func extractEditedSpan(
+        pasted: String, prefix: String, suffix: String, from fieldAfter: String
+    ) -> String? {
+        let trimmedAfter = fieldAfter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAfter.isEmpty else { return nil }
+
+        // If the paste was the entire field, compare directly.
+        if prefix.isEmpty && suffix.isEmpty {
+            return trimmedAfter
+        }
+
+        var start = fieldAfter.startIndex
+        if !prefix.isEmpty {
+            let anchor = String(prefix.suffix(32))
+            if let range = fieldAfter.range(of: anchor) {
+                start = range.upperBound
+            } else {
+                return nil
+            }
+        }
+
+        var end = fieldAfter.endIndex
+        if !suffix.isEmpty {
+            let anchor = String(suffix.prefix(32))
+            if let range = fieldAfter.range(of: anchor, range: start..<fieldAfter.endIndex) {
+                end = range.lowerBound
+            } else {
+                return nil
+            }
+        }
+
+        guard start < end else { return nil }
+        return String(fieldAfter[start..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Compares `original` (what Yap pasted) against `edited` (what the user changed it to) and
+    /// returns high-confidence phonetic/spelling corrections only.
+    static func extractCorrections(original: String, edited: String) -> [LearnedCorrection] {
+        let origTokens = tokenize(original)
+        let editTokens = tokenize(edited)
+        guard !origTokens.isEmpty, !editTokens.isEmpty else { return [] }
+        guard origTokens != editTokens else { return [] }
+
+        // Align using LCS to isolate contiguous replacement hunks (removed span <-> inserted span).
+        let hunks = replacementHunks(from: origTokens, to: editTokens)
+
+        // Ignore large rewrites (>50% of original words changed): the user is rephrasing, not fixing ASR.
+        let removedWordCount = hunks.reduce(0) { $0 + $1.0.count }
+        if origTokens.count >= 4, Double(removedWordCount) / Double(origTokens.count) > 0.50 {
+            return []
+        }
+
+        var results: [LearnedCorrection] = []
+
+        for (removed, inserted) in hunks {
+            // Only learn concise 1–2 word substitutions (never pure insertions or pure deletions).
+            guard (1...2).contains(removed.count), (1...2).contains(inserted.count) else { continue }
+            let wrong = removed.joined(separator: " ")
+            let right = inserted.joined(separator: " ")
+            guard wrong != right, (2...32).contains(wrong.count), (2...32).contains(right.count) else { continue }
+            // Never replace a single stop-word with anything.
+            if removed.count == 1 && stopWords.contains(wrong.lowercased()) { continue }
+            // Never learn purely numeric changes ("5" -> "6").
+            if wrong.allSatisfy({ $0.isNumber || $0 == "." }) || right.allSatisfy({ $0.isNumber || $0 == "." }) {
+                continue
+            }
+
+            guard isPlausibleCorrection(wrong: wrong, right: right) else { continue }
+
+            let unusual = inserted.contains { Vocabulary.isTerm($0) }
+                || (inserted.count == 1 && wrong.lowercased() == right.lowercased() && right != right.lowercased())
+            results.append(LearnedCorrection(wrong: wrong, right: right, isUnusualTerm: unusual))
+        }
+        return results
+    }
+
+    /// True when `wrong` and `right` are orthographically or phonetically close enough to be an ASR
+    /// mishearing rather than the user changing their mind ("five" → "six").
+    static func isPlausibleCorrection(wrong: String, right: String) -> Bool {
+        let normA = normalizedBytes(wrong)
+        let normB = normalizedBytes(right)
+        guard !normA.isEmpty, !normB.isEmpty else { return false }
+
+        // Exact same letters with different spacing/casing/punctuation ("super base" -> "Supabase").
+        if normA == normB { return true }
+
+        let editSim = Vocabulary.similarity(normA, normB)
+        if editSim >= 0.50 { return true }
+
+        // Phonetic skeleton check ("clod code" -> "Claude Code", "broad" -> "prod", "Ania" -> "Anya").
+        let soundA = joinedSoundKey(wrong)
+        let soundB = joinedSoundKey(right)
+        if !soundA.isEmpty && !soundB.isEmpty {
+            let soundSim = Vocabulary.similarity(soundA, soundB)
+            if soundSim >= 0.65 { return true }
+        }
+        return false
+    }
+
+    private static func tokenize(_ text: String) -> [String] {
+        // Keep apostrophes and intra-word hyphens/dots/pluses (e.g. "fal.ai", "C++", "don't").
+        let pattern = try! NSRegularExpression(pattern: #"[A-Za-z0-9]+(?:['’.+#-][A-Za-z0-9]+)*"#)
+        return pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+            Range($0.range, in: text).map { String(text[$0]) }
+        }
+    }
+
+    private static func normalizedBytes(_ text: String) -> [UInt8] {
+        Array(text.lowercased().utf8.filter { ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) })
+    }
+
+    private static func joinedSoundKey(_ text: String) -> [UInt8] {
+        var joined: [UInt8] = []
+        for word in text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            for byte in Vocabulary.soundKey(String(word)) where joined.last != byte {
+                joined.append(byte)
+            }
+        }
+        return joined
+    }
+
+    /// Computes aligned replacement hunks via classic DP LCS on token arrays.
+    private static func replacementHunks(from a: [String], to b: [String]) -> [([String], [String])] {
+        let m = a.count
+        let n = b.count
+        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        for i in stride(from: m - 1, through: 0, by: -1) {
+            for j in stride(from: n - 1, through: 0, by: -1) {
+                if a[i] == b[j] {
+                    dp[i][j] = dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                }
+            }
+        }
+
+        var hunks: [([String], [String])] = []
+        var i = 0
+        var j = 0
+        while i < m || j < n {
+            if i < m && j < n && a[i] == b[j] {
+                i += 1
+                j += 1
+            } else {
+                var rem: [String] = []
+                var ins: [String] = []
+                while i < m || j < n {
+                    if i < m && j < n && a[i] == b[j] { break }
+                    if i < m && (j == n || dp[i + 1][j] >= dp[i][j + 1]) {
+                        rem.append(a[i])
+                        i += 1
+                    } else if j < n {
+                        ins.append(b[j])
+                        j += 1
+                    }
+                }
+                if !rem.isEmpty || !ins.isEmpty {
+                    hunks.append((rem, ins))
+                }
+            }
+        }
+        return hunks
+    }
+}
+
+/// Persists candidate edit counts (`learned.json`) so everyday-word corrections require 2 sightings
+/// before becoming permanent replacements, while unusual names/terms learn on the first edit.
+struct LearnedStore: Codable {
+    /// Keyed by "<wrong.lowercased()>→<right>" -> number of times seen.
+    var sightings: [String: Int] = [:]
+
+    static let fileURL = Paths.support.appendingPathComponent("learned.json")
+
+    static func load(from url: URL = fileURL) -> LearnedStore {
+        guard let data = try? Data(contentsOf: url),
+            let decoded = try? JSONDecoder().decode(LearnedStore.self, from: data)
+        else { return LearnedStore() }
+        return decoded
+    }
+
+    func save(to url: URL = fileURL) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard var data = try? encoder.encode(self) else { return }
+        data.append(0x0A)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// Records a correction and returns true if it should now be promoted to config.
+    mutating func record(_ correction: LearnedCorrection) -> Bool {
+        let key = "\(correction.wrong.lowercased())→\(correction.right)"
+        let count = (sightings[key] ?? 0) + 1
+        sightings[key] = count
+        if correction.isUnusualTerm { return count >= 1 }
+        return count >= 2
+    }
+}
+
+/// Briefly observes the focused AX text element after a paste and reports any user corrections.
+final class EditObserver {
+    private var timer: Timer?
+    private var element: AXUIElement?
+    private var bundleID: String?
+    private var pastedText = ""
+    private var prefix = ""
+    private var suffix = ""
+    private var lastObservedSpan = ""
+    private var lastChangeAt = Date.distantPast
+    private var startedAt = Date.distantPast
+    private var onLearned: (([LearnedCorrection]) -> Void)?
+
+    /// Maximum window to watch for a correction after pasting.
+    private static let maxWindow: TimeInterval = 15
+    /// Once the user pauses editing for this long, finalize and extract corrections.
+    private static let settleDelay: TimeInterval = 2.0
+
+    func cancel() {
+        timer?.invalidate()
+        timer = nil
+        element = nil
+        onLearned = nil
+    }
+
+    /// Starts observing the currently focused text element right after Yap pasted `pastedText`.
+    /// Waits 0.35s so the target app finishes applying ⌘V before capturing the initial field state.
+    func beginWatching(pastedText: String, onLearned: @escaping ([LearnedCorrection]) -> Void) {
+        cancel()
+        let cleaned = pastedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, AXIsProcessTrusted() else { return }
+        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+            let bundleID = frontApp.bundleIdentifier,
+            bundleID != Bundle.main.bundleIdentifier
+        else { return }
+
+        self.pastedText = cleaned
+        self.bundleID = bundleID
+        self.onLearned = onLearned
+        self.startedAt = Date()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.captureBaseline()
+        }
+    }
+
+    private func captureBaseline() {
+        guard let bundleID,
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID,
+            let focused = focusedTextElement(),
+            let initialValue = stringValue(of: focused),
+            let pastedRange = initialValue.range(of: pastedText, options: .backwards)
+        else {
+            cancel()
+            return
+        }
+
+        element = focused
+        prefix = String(initialValue[..<pastedRange.lowerBound])
+        suffix = String(initialValue[pastedRange.upperBound...])
+        lastObservedSpan = pastedText
+        lastChangeAt = Date()
+
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
+            self?.poll()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    private func poll() {
+        guard let element, let bundleID else {
+            cancel()
+            return
+        }
+        let now = Date()
+        let sameApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID
+        guard sameApp, let value = stringValue(of: element) else {
+            finalizeAndStop()
+            return
+        }
+
+        guard let currentSpan = EditDiff.extractEditedSpan(
+            pasted: pastedText, prefix: prefix, suffix: suffix, from: value)
+        else {
+            // Field was cleared (e.g., message sent) or anchors vanished — commit whatever edit we last saw.
+            finalizeAndStop()
+            return
+        }
+
+        if currentSpan != lastObservedSpan {
+            lastObservedSpan = currentSpan
+            lastChangeAt = now
+        } else if lastObservedSpan != pastedText, now.timeIntervalSince(lastChangeAt) >= Self.settleDelay {
+            finalizeAndStop()
+            return
+        }
+
+        if now.timeIntervalSince(startedAt) >= Self.maxWindow {
+            finalizeAndStop()
+        }
+    }
+
+    private func finalizeAndStop() {
+        let finalSpan = lastObservedSpan
+        let original = pastedText
+        let callback = onLearned
+        cancel()
+
+        guard finalSpan != original else { return }
+        let corrections = EditDiff.extractCorrections(original: original, edited: finalSpan)
+        if !corrections.isEmpty {
+            callback?(corrections)
+        }
+    }
+
+    private func focusedTextElement() -> AXUIElement? {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.2)
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+            let value, CFGetTypeID(value) == AXUIElementGetTypeID()
+        {
+            return (value as! AXUIElement)
+        }
+        return nil
+    }
+
+    private func stringValue(of element: AXUIElement) -> String? {
+        AXUIElementSetMessagingTimeout(element, 0.2)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success else {
+            return nil
+        }
+        return value as? String
+    }
+}

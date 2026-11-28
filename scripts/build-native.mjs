@@ -1,31 +1,37 @@
 #!/usr/bin/env node
-// Builds the Swift helper and wraps it in ~/Library/Application Support/yap/Yap.app.
-// `yap` runs this on first use and after updates; `npm run build:app` runs it by hand.
+// Builds the Swift native app and packages it as a signed macOS app bundle (Yap.app).
 //
-// The helper has to be a signed app bundle: macOS ties the Microphone and Accessibility
-// grants to the bundle's code signature, and the microphone prompt needs an Info.plist.
-// It lives outside the npm package so its path, and the login item pointing at it, survive
-// reinstalls, and so building never needs write access to a global node_modules.
+// Usage:
+//   node scripts/build-native.mjs              # builds dist/Yap.app
+//   node scripts/build-native.mjs --install    # builds and installs to /Applications/Yap.app
+//   YAP_APP_DIR=/custom/dir node scripts/build-native.mjs
+//   YAP_CODESIGN_IDENTITY="..." node scripts/build-native.mjs
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { sourceHash } from './source-hash.mjs'
 
+const args = new Set(process.argv.slice(2))
+const installMode = args.has('--install')
+
 const root = path.resolve(import.meta.dirname, '..')
 const native = path.join(root, 'native')
-const support = process.env.YAP_APP_DIR ?? path.join(homedir(), 'Library', 'Application Support', 'yap')
-const target = path.join(support, 'Yap.app')
-// Swift's build folder is big; keep it in Caches, where it also speeds up rebuilds after updates.
+const outDir = process.env.YAP_APP_DIR ?? (installMode ? '/Applications' : path.join(root, 'dist'))
+const target = path.join(outDir, 'Yap.app')
+const support = path.join(homedir(), 'Library', 'Application Support', 'yap')
+// Keep Swift's build folder in Caches so incremental rebuilds stay fast.
 const scratch = path.join(homedir(), 'Library', 'Caches', 'yap', 'build')
-// Assemble and sign in a staging folder, then swap it into place, so a running copy of Yap
-// never sees a half-written bundle.
-const staging = path.join(support, `.staging-${process.pid}`)
+const staging = path.join(tmpdir(), `yap-build-${process.pid}`)
 const app = path.join(staging, 'Yap.app')
-const { version } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
+const { version: pkgVersion } = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
+const version = process.env.YAP_VERSION || pkgVersion
+const requireSigning = process.env.YAP_REQUIRE_SIGNING === '1' || process.env.YAP_REQUIRE_SIGNING === 'true'
 
-const BUNDLE_ID = 'com.yap-dictate.helper'
+const BUNDLE_ID = 'com.yap-dictate.app'
+const EXECUTABLE = 'Yap'
+const entitlements = path.join(native, 'Resources', 'Yap.entitlements')
 
 const buildArgs = ['build', '-c', 'release', '--arch', 'arm64', '--scratch-path', scratch]
 const build = spawnSync('swift', buildArgs, { cwd: native, stdio: 'inherit' })
@@ -40,12 +46,13 @@ rmSync(staging, { recursive: true, force: true })
 const contents = path.join(app, 'Contents')
 mkdirSync(path.join(contents, 'MacOS'), { recursive: true })
 mkdirSync(path.join(contents, 'Resources'), { recursive: true })
+
 // Regenerate with `swift scripts/make-icon.swift`.
 cpSync(path.join(native, 'Resources', 'AppIcon.icns'), path.join(contents, 'Resources', 'AppIcon.icns'))
 
 // FluidAudio's resource bundle is deliberately left out: it only holds a text-to-speech
 // lexicon, which dictation never loads.
-const executable = path.join(contents, 'MacOS', 'yap-helper')
+const executable = path.join(contents, 'MacOS', EXECUTABLE)
 cpSync(path.join(binDir, 'yap-helper'), executable)
 chmodSync(executable, 0o755)
 
@@ -58,11 +65,12 @@ writeFileSync(
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
   <key>CFBundleName</key><string>Yap</string>
   <key>CFBundleDisplayName</key><string>Yap</string>
-  <key>CFBundleExecutable</key><string>yap-helper</string>
+  <key>CFBundleExecutable</key><string>${EXECUTABLE}</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>${version}</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -72,8 +80,9 @@ writeFileSync(
 `,
 )
 
-// A real signing identity keeps the permission grants across rebuilds. Ad-hoc signatures
-// change with every build, so macOS asks for Microphone and Accessibility again each time.
+// A real signing identity keeps Microphone and Accessibility grants across rebuilds.
+// Prefer Developer ID Application (supports Hardened Runtime + timestamp), then Apple Development,
+// then ad-hoc.
 function signingIdentity() {
   if (process.env.YAP_CODESIGN_IDENTITY) return process.env.YAP_CODESIGN_IDENTITY
   const found = spawnSync('security', ['find-identity', '-v', '-p', 'codesigning'], { encoding: 'utf8' })
@@ -86,15 +95,34 @@ function signingIdentity() {
 }
 
 function sign(identity) {
-  return spawnSync('codesign', ['--force', '--sign', identity, '--identifier', BUNDLE_ID, app], {
+  const isDeveloperID = identity.startsWith('Developer ID Application')
+  const signArgs = ['--force', '--deep', '--sign', identity, '--identifier', BUNDLE_ID]
+  if (identity !== '-') {
+    signArgs.push('--options', 'runtime')
+    if (existsSync(entitlements)) signArgs.push('--entitlements', entitlements)
+    if (isDeveloperID) signArgs.push('--timestamp')
+  }
+  signArgs.push(app)
+  return spawnSync('codesign', signArgs, {
     encoding: 'utf8',
     timeout: 60_000,
   })
 }
 
 let identity = signingIdentity()
+if (requireSigning && identity === '-') {
+  console.error('yap: YAP_REQUIRE_SIGNING is set, but no Apple signing identity was found in the keychain.')
+  rmSync(staging, { recursive: true, force: true })
+  process.exit(1)
+}
 let signed = sign(identity)
 if (signed.status !== 0 && identity !== '-') {
+  if (requireSigning) {
+    console.error(`yap: signing with "${identity}" failed (YAP_REQUIRE_SIGNING is set):`)
+    console.error((signed.stderr ?? '').trim())
+    rmSync(staging, { recursive: true, force: true })
+    process.exit(1)
+  }
   console.warn(`yap: signing with "${identity}" failed; falling back to an ad-hoc signature.`)
   console.warn((signed.stderr ?? '').trim())
   identity = '-'
@@ -106,10 +134,38 @@ if (signed.status !== 0) {
   process.exit(1)
 }
 
-const previous = path.join(staging, 'previous')
-if (existsSync(target)) renameSync(target, previous)
-renameSync(app, target)
-rmSync(staging, { recursive: true, force: true })
-writeFileSync(path.join(support, 'build.json'), JSON.stringify({ source: sourceHash(), version }, null, 2) + '\n')
+const verify = spawnSync('codesign', ['--verify', '--deep', '--strict', app], { encoding: 'utf8' })
+if (verify.status !== 0) {
+  console.error('yap: codesign verification failed:')
+  console.error((verify.stderr ?? '').trim())
+  rmSync(staging, { recursive: true, force: true })
+  process.exit(1)
+}
+
+mkdirSync(outDir, { recursive: true })
+const backup = path.join(outDir, `.Yap.previous-${process.pid}`)
+rmSync(backup, { recursive: true, force: true })
+try {
+  if (existsSync(target)) renameSync(target, backup)
+  try {
+    renameSync(app, target)
+  } catch (err) {
+    if (err.code !== 'EXDEV') throw err
+    cpSync(app, target, { recursive: true, preserveTimestamps: true })
+  }
+  rmSync(backup, { recursive: true, force: true })
+} catch (err) {
+  if (!existsSync(target) && existsSync(backup)) renameSync(backup, target)
+  rmSync(staging, { recursive: true, force: true })
+  throw err
+} finally {
+  rmSync(staging, { recursive: true, force: true })
+}
+
+mkdirSync(support, { recursive: true })
+writeFileSync(
+  path.join(support, 'build.json'),
+  JSON.stringify({ source: sourceHash(), version, bundleId: BUNDLE_ID, appPath: target }, null, 2) + '\n',
+)
 
 console.log(`Built ${target.replace(homedir(), '~')} (signed: ${identity === '-' ? 'ad-hoc' : identity})`)

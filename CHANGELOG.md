@@ -4,6 +4,11 @@
 
 - An on/off switch at the top of the menu turns Yap off without quitting: the hotkey goes back to macOS, the screen is not read, and the microphone is released. The model stays loaded, so switching back on is instant. Also `yap on` and `yap off`; `yap status` and `yap doctor` show it. The setting survives restarts.
 - The menu's status line lines up with the items below it.
+- Text on screen no longer rewrites everyday words. With `YAP_CODESIGN_IDENTITY` in a terminal, "I don't know" came out as "IDENTITY know"; a phrase now has to be close in letters as well as sound, and contractions are read as whole words.
+- A name on screen that sounds exactly like an everyday word is checked against the audio, so "cloud" can become Claude when Claude is on screen. A corrected name keeps its possessive.
+- Formatting removes "like" as a filler, cut-off words ("th if" → "if"), phrases started twice ("you should you should" → "you should"), "that okay, …", a trailing "I mean" or "basically", and "So" opening a sentence. "Gonna" becomes "going to", and measurements are written in digits ("thirty-five minutes" → "35 minutes").
+- FluidAudio 0.18.4.
+- For contributors: `yap-helper batch-eval` runs many recordings through the app's own steps, and `scripts/eval-wispr.py` scores them against reference transcripts with and without text on screen.
 
 ## 0.1.0
 

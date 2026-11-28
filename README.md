@@ -104,8 +104,11 @@ Parakeet already writes punctuation, capitals and numbers ("$25", "3 o'clock"). 
 
 | You say | You get |
 | --- | --- |
-| "Um, so we should, uh, ship it" | So we should ship it |
+| "Um, so we should, uh, ship it" | We should ship it |
 | "The the build failed" | The build failed |
+| "It should like be able to, like, retry" | It should be able to retry |
+| "Enable it for the ta enable it for the workspace" | Enable it for the workspace |
+| "It took thirty-five minutes" | It took 35 minutes |
 | "I need three things from the store: milk, eggs and bread" | I need three things from the store:<br>- Milk<br>- Eggs<br>- Bread |
 | "Three things. One milk, two eggs, three bread." | Three things:<br>1. Milk<br>2. Eggs<br>3. Bread |
 | "First, refactor. Second, migrate." | 1. Refactor<br>2. Migrate |
@@ -115,7 +118,7 @@ Parakeet already writes punctuation, capitals and numbers ("$25", "3 o'clock"). 
 | "Look at seven two seven, it's a four oh four" | Look at 727, it's a 404 |
 | "The window is one twenty eight k" | The window is 128k |
 
-These are plain text rules, not a language model, so they take about 0.2 ms. Turn them off with **Format Text** in the menu bar or `yap config set format false`.
+"Like" stays where it means something ("feels like", "I like", "something like this"). These are plain text rules, not a language model, so they take well under a millisecond. Turn them off with **Format Text** in the menu bar or `yap config set format false`.
 
 ## Menu bar
 

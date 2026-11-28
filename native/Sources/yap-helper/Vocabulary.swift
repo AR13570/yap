@@ -62,6 +62,9 @@ enum Vocabulary {
     private static let identifier = try! NSRegularExpression(pattern: #"\b[A-Za-z]{2,10}[-_]?[0-9]{1,7}\b"#)
     /// Runs of letters or digits: "Re", "727".
     private static let alphanumeric = try! NSRegularExpression(pattern: #"[A-Za-z0-9]+"#)
+    /// The same, with contractions and possessives kept whole: "don't", "it's", "Priya's". Split
+    /// at the apostrophe, "don't" becomes the two non-words "don" and "t".
+    private static let spokenWord = try! NSRegularExpression(pattern: #"[A-Za-z0-9]+(?:['’][A-Za-z]+)*"#)
 
     /// Identifiers on screen, most frequent first. Spoken as "re seven two seven", they are
     /// matched by their letters and digits rather than by sound.
@@ -108,6 +111,8 @@ enum Vocabulary {
                 let isIdentifier = term.contains(where: \.isNumber)
                 guard isIdentifier || length > 1 || (surface.lowercased() != term.lowercased() && surface.count != term.count)
                 else { continue }
+                // "ACME server" is not the "acmeserver" in a URL: the capitals were heard.
+                guard !losesAcronym(span.map { text[$0] }, in: term) else { continue }
                 output += text[cursor..<range.lowerBound] + term
                 cursor = range.upperBound
                 index += length
@@ -117,6 +122,14 @@ enum Vocabulary {
             if !matched { index += 1 }
         }
         return output + text[cursor...]
+    }
+
+    /// Whether writing these words as `term` would put a word heard in capitals into lowercase.
+    private static func losesAcronym(_ words: [Substring], in term: String) -> Bool {
+        words.contains { word in
+            word.count >= 2 && word.allSatisfy { $0.isUppercase || $0.isNumber } && word.contains(where: \.isLetter)
+                && !term.contains(word)
+        }
     }
 
     // MARK: - Sound-alike phrases
@@ -136,7 +149,7 @@ enum Vocabulary {
         for text in texts {
             for match in clause.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
                 guard let range = Range(match.range, in: text) else { continue }
-                let words = alphanumeric.matches(in: text, range: NSRange(range, in: text)).compactMap {
+                let words = spokenWord.matches(in: text, range: NSRange(range, in: text)).compactMap {
                     Range($0.range, in: text).map { String(text[$0]) }
                 }
                 let keys = words.map(soundKey)
@@ -158,12 +171,12 @@ enum Vocabulary {
     }
 
     /// Swaps transcript phrases for on-screen phrases that sound the same but are spelled
-    /// differently: with "yap logs" on screen, "Yeah, plugs" becomes "yap logs". Runs of words
-    /// are matched freely; a single word only when the screen word is unusual ("Versal" →
-    /// Vercel), so an ordinary word is never swapped for another ordinary word. Costs nothing.
+    /// differently: with "yap logs" on screen, "Yeah, plugs" becomes "yap logs", and "Versal"
+    /// becomes Vercel. A matching sound is only a hint, since the sound key drops vowels and
+    /// many phrases share one; `isPlausibleSwap` decides. Costs nothing.
     static func soundAlike(_ text: String, phrases: PhraseIndex) -> String {
         guard !phrases.isEmpty else { return text }
-        let tokens = alphanumeric.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+        let tokens = spokenWord.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
             Range($0.range, in: text)
         }
         let keys = tokens.map { soundKey(String(text[$0])) }
@@ -211,23 +224,52 @@ enum Vocabulary {
         return output + text[cursor...]
     }
 
-    /// Setting aside words the two share at either end, what differs must be more than one
-    /// ordinary word: "Yeah, plugs" → "yap logs" is a real mishearing, "the locks" → "the logs"
-    /// just trades one ordinary word for another. A lone unusual screen word is fine ("Versal" → Vercel).
+    /// Whether the words that differ could be one phrase misheard as the other. A shared sound
+    /// key is weak evidence: "I don't" and IDENTITY, "enable the" and ENABLED, "access to" and
+    /// Exit all share one. So the letters must be close as well, and ordinary words are only
+    /// traded for other ordinary words as a run of the same length ("Yeah, plugs" → "yap logs"),
+    /// never one for one ("the locks" → "the logs") and never by merging or splitting them.
+    /// Words may merge into a name only when the letters nearly match.
     private static func isPlausibleSwap(_ heard: String, _ phrase: String) -> Bool {
-        var heardWords = heard.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map { $0.lowercased() }
-        var screenWords = phrase.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map { String($0) }
-        while let first = heardWords.first, first == screenWords.first?.lowercased() {
+        var heardWords = words(in: heard)
+        var screenWords = words(in: phrase)
+        while let first = heardWords.first, first.lowercased() == screenWords.first?.lowercased() {
             heardWords.removeFirst()
             screenWords.removeFirst()
         }
-        while let last = heardWords.last, last == screenWords.last?.lowercased() {
+        while let last = heardWords.last, last.lowercased() == screenWords.last?.lowercased() {
             heardWords.removeLast()
             screenWords.removeLast()
         }
-        if heardWords.count > 1 || screenWords.count > 1 { return true }
-        guard let screenWord = screenWords.first else { return false }
-        return !isEveryday(screenWord) && !screenWord.contains(where: \.isNumber)
+        guard !heardWords.isEmpty, !screenWords.isEmpty,
+            !screenWords.contains(where: { $0.contains(where: \.isNumber) })
+        else { return false }
+
+        let screenKey = normalized(screenWords.joined())
+        // "a message" is not iMessage: one of the words is nearly the term already, and the
+        // other is only its neighbour.
+        if heardWords.count > 1, screenWords.count == 1,
+            heardWords.contains(where: { similarity(normalized($0), screenKey) >= 0.8 })
+        {
+            return false
+        }
+        let closeness = similarity(normalized(heardWords.joined()), screenKey)
+        let heardOrdinary = heardWords.allSatisfy(isEveryday)
+        let screenOrdinary = screenWords.allSatisfy(isEveryday)
+        if heardOrdinary && screenOrdinary {
+            return heardWords.count > 1 && heardWords.count == screenWords.count && closeness >= 0.6
+        }
+        // A name or product on screen for ordinary words, or a real word for one the model made
+        // up. Folding several words into fewer, or the reverse, needs much closer letters:
+        // "clawd does not" is not "Claude Sonnet".
+        guard heardWords.count == screenWords.count else { return closeness >= 0.7 }
+        return closeness >= (heardOrdinary ? 0.6 : 0.5)
+    }
+
+    private static func words(in text: String) -> [String] {
+        spokenWord.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+            Range($0.range, in: text).map { String(text[$0]) }
+        }
     }
 
     /// A rough sound key: the consonant skeleton, with voiced and unvoiced pairs merged and
@@ -283,14 +325,29 @@ enum Vocabulary {
 
     // MARK: - Near misses
 
+    /// Whether a word is ordinary English. Contractions count when the word they shorten does
+    /// ("don't", "it's", "we'll"); the word list has none of them. A name's possessive does not.
     static func isEveryday(_ word: String) -> Bool {
-        let letters = word.lowercased().filter { $0.isLetter }
+        let lower = word.lowercased().replacingOccurrences(of: "’", with: "'")
+        if let apostrophe = lower.firstIndex(of: "'") {
+            let stem = String(lower[..<apostrophe])
+            let ending = String(lower[lower.index(after: apostrophe)...])
+            guard contractionEndings.contains(ending) else { return false }
+            if ending == "t" { return negations.contains(stem) || (stem.hasSuffix("n") && isEveryday(String(stem.dropLast()))) }
+            return isEveryday(stem)
+        }
+        let letters = lower.filter { $0.isLetter }
         return !letters.isEmpty && english?.contains(letters) == true
     }
 
+    private static let contractionEndings: Set<String> = ["t", "s", "re", "ll", "ve", "d", "m"]
+    /// "can't", "won't", "shan't", "ain't": the part before "'t" is not the word plus "n".
+    private static let negations: Set<String> = ["can", "won", "shan", "ain"]
+
     /// Transcript words that look like a mishearing of a vocabulary term. See `looksLikeMishearing`.
     static func nearMisses(in text: String, terms: [String]) -> [String] {
-        let words = Array(text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).prefix(300))
+        // Whole words, so that "don't" is not read as the non-words "don" and "t".
+        let words = Array(self.words(in: text).prefix(300))
         let targets: [(term: String, key: [UInt8], letters: [Int], words: Int)] = terms.compactMap { term in
             let key = normalized(term)
             guard key.count >= 4 else { return nil }
@@ -345,7 +402,8 @@ enum Vocabulary {
     /// - the same letters spaced or joined differently: "Fluid Audio" for FluidAudio;
     /// - an unusual word, loosely: "superbase" for Supabase, "Shaden" for shadcn;
     /// - several words run together, closely: "change lock" for changelog, "super base" for Supabase;
-    /// - a single everyday word, only if nearly identical, so "refactor" never becomes React.
+    /// - a single everyday word, only if nearly identical, so "refactor" never becomes React,
+    ///   or if it sounds exactly like a name on screen: "cloud" for Claude.
     /// Case-only differences never count.
     static func looksLikeMishearing(_ heard: String, of term: String) -> Bool {
         var scratch = DistanceScratch()
@@ -371,7 +429,23 @@ enum Vocabulary {
             // The term with a neighbouring word ("a React", "the Supabase") is not a mishearing.
             return !span.wordKeys.contains { similarity($0, termKey, scratch: &scratch) >= 0.8 }
         }
-        return score >= (span.everyday ? 0.85 : 0.6)
+        if span.everyday {
+            // The model heard a real word. "message" with iMessage on screen, or "thread" with
+            // Threads, is that word and not a mishearing of the longer one.
+            guard !span.key.starts(with: termKey), !termKey.starts(with: span.key),
+                !span.key.reversed().starts(with: termKey.reversed()), !termKey.reversed().starts(with: span.key.reversed())
+            else { return false }
+            if score >= 0.85 { return true }
+            // A real word that sounds just like a name on screen: "cloud" with Claude there.
+            // The letters cannot settle it, so the audio check does. A name of two consonants
+            // shares its sound with too many words ("call", "cool", "kale") to wait on the audio for.
+            let sound = soundKey(term)
+            return score >= 0.5 && sound.count >= 3 && !isEveryday(term) && soundKey(span.text) == sound
+        }
+        // A word the model made up: close letters, or looser letters with the same sound and
+        // the same start ("Versal" for Vercel, "Lina" for Leena, but "Tanya" is not Danna).
+        return score >= 0.7
+            || (score >= 0.6 && span.key.first == termKey.first && soundKey(span.text) == soundKey(term))
     }
 
     /// Whether to accept the audio check's suggestion to replace `heard` with `term`.
@@ -389,10 +463,17 @@ enum Vocabulary {
                 let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                 let range = Range(match.range, in: text)
             else { continue }
-            text.replaceSubrange(range, with: term)
+            // A misheard "Anushaa's" is Anusha's, not Anusha.
+            let heardEnding = possessiveEnding(of: heard)
+            text.replaceSubrange(range, with: possessiveEnding(of: term).isEmpty ? term + heardEnding : term)
             count += 1
         }
         return (text, count)
+    }
+
+    private static func possessiveEnding(of word: String) -> String {
+        for ending in ["'s", "’s"] where word.lowercased().hasSuffix(ending) { return String(word.suffix(2)) }
+        return ""
     }
 
     /// How often each letter and digit appears.

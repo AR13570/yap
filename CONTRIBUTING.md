@@ -47,6 +47,18 @@ node bin/yap.js transcribe /tmp/test.wav
 
 `--raw` skips formatting, and `--runs 5` repeats the transcription to measure speed.
 
+### Measuring a change on real recordings
+
+`scripts/eval-wispr.py` scores Yap against a folder of recordings that each have a reference transcript, the terms that were on screen, and a `dev` or `test` label. It reports closeness (1 − word error rate) and timing on three tracks: audio only, audio with the screen as it was, and audio with 100 unrelated terms and code identifiers on screen. The third must match the first word for word: text on screen that nobody said should change nothing.
+
+```sh
+cd native && swift build -c release --arch arm64 && cd ..
+scripts/eval-wispr.py --split dev --label my-change          # all three tracks
+scripts/eval-wispr.py --split dev --tracks A --reuse-audio my-change --show 10   # text rules only, in a second
+```
+
+Work on `dev`, and run `test` once when the change is finished. Recordings and results stay in `~/Library/Caches/yap`; keep names and phrases from your own dictations out of the source and the tests.
+
 ## Images
 
 Everything in `docs/images` is generated from code, so it stays in sync with the app:

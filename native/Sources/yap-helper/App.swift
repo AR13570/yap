@@ -1,10 +1,11 @@
 import AVFoundation
 import AppKit
 import ApplicationServices
+import SwiftUI
 
 /// Ties the pieces together: hotkey → record → transcribe → insert.
 /// Everything here runs on the main thread, which is what makes the `Sendable` claim hold.
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unchecked Sendable {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation, @unchecked Sendable {
     private enum Phase {
         case idle
         /// Hands-free takes keep recording after the hotkey is released.
@@ -12,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         case transcribing
     }
 
+    private static let reopenNotification = Notification.Name("com.yap-dictate.app.reopen")
     /// Takes shorter than this are treated as an accidental tap of the hotkey.
     private static let minimumHold: TimeInterval = 0.25
     /// A modifier-only hotkey toggles when it is pressed and released within this window.
@@ -25,12 +27,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
     private var state = DaemonState()
     private let recorder = Recorder()
     private let hud = HUD()
+    private let editObserver = EditObserver()
+    private var learnedStore = LearnedStore.load()
     private var transcriber: Transcriber!
     private var loadTask: Task<Void, Error>?
     private var hotkey: HotkeyMonitor!
     private var statusItem: NSStatusItem!
     private var permissionTimer: Timer?
     private var signalSources: [DispatchSourceSignal] = []
+    private var store: AppStore!
+    private var windowController: SettingsWindowController!
+    private var hotkeySuspended = false
 
     private var configError: String?
     private var phase = Phase.idle
@@ -44,36 +51,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
     private weak var hintMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Log.info("yap-helper starting (pid \(state.pid))")
+        Log.info("Yap starting (pid \(state.pid))")
+        installMainMenu()
         installSignalHandlers()
 
-        let spec: HotkeySpec
-        do {
-            spec = try HotkeySpec.parse(config.hotkey)
-        } catch {
-            Log.info("config: \(error); falling back to fn")
-            configError = "\(error)"
-            state.error = configError
-            spec = try! HotkeySpec.parse("fn")
-        }
+        let spec = parseHotkey(config.hotkey)
         state.hotkey = spec.description
-        hotkey = HotkeyMonitor(spec: spec)
-        // These fire inside the event tap, which macOS disables if it is slow to return,
-        // so the real work is deferred. Escape has to answer synchronously to be swallowed.
-        hotkey.onDown = { [weak self] in DispatchQueue.main.async { self?.hotkeyDown() } }
-        hotkey.onUp = { [weak self] in DispatchQueue.main.async { self?.hotkeyUp() } }
-        hotkey.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
-        hotkey.onEscape = { [weak self] in self?.escapePressed() ?? false }
-        hotkey.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
+        hotkey = makeHotkeyMonitor(spec: spec)
 
         let model = ModelID(rawValue: config.model) ?? .v2
         if model.rawValue != config.model {
             Log.info("config: unknown model \"\(config.model)\"; using \(model.rawValue)")
+            config.model = model.rawValue
         }
         state.model = model.rawValue
         transcriber = Transcriber(model: model)
         hud.levelProvider = { [weak self] in self?.recorder.level ?? 0 }
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
+
+        setupStoreAndWindow()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.toolTip = "Yap"
@@ -84,8 +80,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         state.paused = config.paused
         recorder.keepsPrepared = !config.paused
         loadModel()
-        requestMicrophone()
-        startHotkey()
+        requestMicrophone(prompt: true)
+        startHotkey(prompt: true)
         // Browsers and Electron apps build their accessibility tree lazily; wake it when an app
         // comes to the front, so screen context is ready for the first dictation there.
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -96,6 +92,192 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
             else { return }
             DispatchQueue.global(qos: .utility).async { ScreenContext.warmUp(app) }
         }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(handleReopenNotification), name: Self.reopenNotification, object: nil)
+        refresh()
+
+        let launchedAsLoginItem =
+            NSAppleEventManager.shared().currentAppleEvent?
+            .paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == DescType(keyAELaunchedAsLogInItem)
+        let launchedInBackground = CommandLine.arguments.contains("--background")
+        let needsSetup = !state.accessibility || state.microphone != "granted"
+        if (!launchedAsLoginItem && !launchedInBackground) || needsSetup {
+            DispatchQueue.main.async { [weak self] in
+                self?.openSettings(tab: .home)
+            }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openSettings()
+        return true
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    @objc private func handleReopenNotification() {
+        DispatchQueue.main.async { [weak self] in
+            self?.openSettings()
+        }
+    }
+
+    private func setupStoreAndWindow() {
+        let store = AppStore(config: config, state: state)
+        store.onTogglePaused = { [weak self] paused in self?.setPaused(paused) }
+        store.onApplyConfig = { [weak self] next in self?.applyConfig(next) }
+        store.onSelectModel = { [weak self] model in self?.switchModel(to: model) }
+        store.onSuspendHotkey = { [weak self] suspended in self?.setHotkeySuspended(suspended) }
+        store.onRequestAccessibility = { [weak self] in self?.startHotkey(prompt: true) }
+        store.onRequestMicrophone = { [weak self] in self?.requestMicrophone(prompt: true) }
+        store.onOpenSystemSettings = { [weak self] pane in self?.openSettingsPane(pane) }
+        store.onOpenKeyboardSettings = { [weak self] in self?.openKeyboardSettings() }
+        store.onCopyText = { [weak self] text in self?.copyTextToClipboard(text) }
+        store.levelProvider = { [weak self] in self?.recorder.level ?? 0 }
+        self.store = store
+
+        windowController = SettingsWindowController(store: store) { isOpen in
+            NSApp.setActivationPolicy(isOpen ? .regular : .accessory)
+        }
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About Yap", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsTab), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Yap", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "Quit Yap", action: #selector(quit), keyEquivalent: "q")
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        let viewItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "View")
+        let homeNav = NSMenuItem(title: "Home", action: #selector(openHomeTab), keyEquivalent: "1")
+        homeNav.target = self
+        let historyNav = NSMenuItem(title: "History", action: #selector(openHistoryTab), keyEquivalent: "2")
+        historyNav.target = self
+        let settingsNav = NSMenuItem(title: "Settings", action: #selector(openSettingsTab), keyEquivalent: "3")
+        settingsNav.target = self
+        viewMenu.addItem(homeNav)
+        viewMenu.addItem(historyNav)
+        viewMenu.addItem(settingsNav)
+        viewItem.submenu = viewMenu
+        mainMenu.addItem(viewItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func parseHotkey(_ raw: String) -> HotkeySpec {
+        do {
+            configError = nil
+            return try HotkeySpec.parse(raw)
+        } catch {
+            Log.info("config: \(error); falling back to fn")
+            configError = "\(error)"
+            state.error = configError
+            return try! HotkeySpec.parse("fn")
+        }
+    }
+
+    private func makeHotkeyMonitor(spec: HotkeySpec) -> HotkeyMonitor {
+        let monitor = HotkeyMonitor(spec: spec)
+        // These fire inside the event tap, which macOS disables if it is slow to return,
+        // so the real work is deferred. Escape has to answer synchronously to be swallowed.
+        monitor.onDown = { [weak self] in DispatchQueue.main.async { self?.hotkeyDown() } }
+        monitor.onUp = { [weak self] in DispatchQueue.main.async { self?.hotkeyUp() } }
+        monitor.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
+        monitor.onEscape = { [weak self] in self?.escapePressed() ?? false }
+        monitor.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
+        return monitor
+    }
+
+    private func applyConfig(_ next: Config) {
+        let previous = config
+        config = next
+        config.save()
+
+        if previous.hotkey != next.hotkey {
+            let spec = parseHotkey(next.hotkey)
+            state.hotkey = spec.description
+            let wasRunning = hotkey.isRunning
+            hotkey.stop()
+            hotkey = makeHotkeyMonitor(spec: spec)
+            if wasRunning && !config.paused && !hotkeySuspended {
+                state.accessibility = AXIsProcessTrusted()
+                state.hotkeyActive = state.accessibility && hotkey.start()
+            }
+            Log.info("hotkey changed to \(spec.description)")
+        }
+
+        if previous.model != next.model, let model = ModelID(rawValue: next.model) {
+            switchModel(to: model, persist: false)
+        }
+
+        if !previous.usesVocabulary && next.usesVocabulary {
+            loadVocabularySupport()
+        }
+        if !next.learnFromEdits {
+            editObserver.cancel()
+        }
+
+        store?.hotkeyError = configError
+        store?.refreshSystemChecks()
+        refresh()
+    }
+
+    private func switchModel(to model: ModelID, persist: Bool = true) {
+        if persist {
+            config.model = model.rawValue
+            config.save()
+        }
+        loadTask?.cancel()
+        loadTask = nil
+        state.model = model.rawValue
+        transcriber = Transcriber(model: model)
+        loadModel()
+        refresh()
+    }
+
+    private func setHotkeySuspended(_ suspended: Bool) {
+        hotkeySuspended = suspended
+        if suspended {
+            if case .recording = phase { cancelRecording() }
+            hotkey.stop()
+            state.hotkeyActive = false
+        } else if !config.paused {
+            state.accessibility = AXIsProcessTrusted()
+            state.hotkeyActive = state.accessibility && hotkey.start()
+        }
         refresh()
     }
 
@@ -105,10 +287,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         state.phase = "loading model"
         state.modelReady = false
         let transcriber = self.transcriber!
+        let modelID = transcriber.model.rawValue
         let task = Task {
             try await transcriber.load { message in
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.state.modelReady else { return }
+                    guard let self, self.state.model == modelID, !self.state.modelReady else { return }
                     self.state.phase = message
                     self.refresh()
                 }
@@ -119,12 +302,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
             let started = Date()
             do {
                 try await task.value
+                guard self.state.model == modelID else { return }
                 Log.info("model \(self.state.model) ready in \(Self.milliseconds(since: started)) ms")
                 self.state.modelReady = true
                 self.state.phase = "ready"
                 self.state.error = self.configError
+                self.store?.refreshSystemChecks()
                 self.loadVocabularySupport()
+                if self.config.format && DisfluencyCleaner.shared.isAvailable {
+                    Task.detached(priority: .userInitiated) { DisfluencyCleaner.shared.warmUp() }
+                }
+            } catch is CancellationError {
+                return
             } catch {
+                guard self.state.model == modelID else { return }
                 Log.info("model load failed: \(error.localizedDescription)")
                 self.state.phase = "model failed to load"
                 self.state.error = error.localizedDescription
@@ -164,9 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
             let started = Date()
             let texts = readScreen ? ScreenContext.visibleText() : []
             let readMs = Self.milliseconds(since: started)
-            var vocabulary = ScreenVocabulary(
-                terms: Vocabulary.terms(in: texts, always: always), identifiers: Vocabulary.identifiers(in: texts),
-                phrases: Vocabulary.phraseIndex(from: texts + always))
+            var vocabulary = ScreenVocabulary(texts: texts, always: always)
             if await transcriber.supportsVocabulary {
                 vocabulary.plan = await transcriber.prepareVocabulary(vocabulary.terms)
             }
@@ -188,13 +377,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         }
     }
 
-    private func requestMicrophone() {
+    private func requestMicrophone(prompt: Bool = true) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
             state.microphone = "granted"
             recorder.prepare()
         case .notDetermined:
             state.microphone = "not requested"
+            guard prompt else { return }
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
                     self?.state.microphone = granted ? "granted" : "denied"
@@ -205,24 +395,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         default:
             state.microphone = "denied"
         }
+        refresh()
     }
 
-    private func startHotkey() {
-        let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        state.accessibility = AXIsProcessTrustedWithOptions(prompt)
+    private func startHotkey(prompt: Bool = true) {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
+        state.accessibility = AXIsProcessTrustedWithOptions(options)
         // Switched off, Yap installs no event tap at all; switching on starts it.
-        if state.accessibility, config.paused || hotkey.start() {
-            state.hotkeyActive = !config.paused
+        if state.accessibility, config.paused || hotkeySuspended || hotkey.start() {
+            state.hotkeyActive = !config.paused && !hotkeySuspended
+            permissionTimer?.invalidate()
+            permissionTimer = nil
             return
         }
 
+        guard permissionTimer == nil else { return }
         Log.info("waiting for the Accessibility permission")
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] timer in
-            guard let self, AXIsProcessTrusted(), self.config.paused || self.hotkey.start() else { return }
+            guard let self, AXIsProcessTrusted(), self.config.paused || self.hotkeySuspended || self.hotkey.start() else {
+                return
+            }
             timer.invalidate()
+            self.permissionTimer = nil
             Log.info("Accessibility granted; " + (self.config.paused ? "Yap is off" : "hotkey \(self.state.hotkey) is active"))
             self.state.accessibility = true
-            self.state.hotkeyActive = !self.config.paused
+            self.state.hotkeyActive = !self.config.paused && !self.hotkeySuspended
             self.refresh()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -261,6 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         Config.persist("paused", paused)
         state.paused = paused
         if paused {
+            editObserver.cancel()
             if case .recording = phase { cancelRecording() }
             hotkey.stop()
             state.hotkeyActive = false
@@ -356,6 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
     // MARK: - Dictation
 
     private func beginRecording() {
+        editObserver.cancel()
         guard state.microphone == "granted" else {
             Log.info("hotkey pressed but microphone access is \(state.microphone)")
             hud.flash(symbol: "mic.slash.fill", "Microphone access needed")
@@ -412,11 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
                     let started = Date()
                     let transcript = try await transcriber.transcribe(samples, plan: screen?.plan)
                     let raw = transcript.text
-                    var text = self.config.format ? Formatter.format(raw) : raw
-                    if let screen {
-                        text = Vocabulary.snap(text, to: screen.identifiers + screen.terms)
-                        text = Vocabulary.soundAlike(text, phrases: screen.phrases)
-                    }
+                    let text = Dictation.text(from: raw, format: self.config.format, screen: screen)
                     let elapsed = Self.milliseconds(since: started)
                     if transcript.checkedVocabulary {
                         Log.info("vocabulary: checked the audio, fixed \(transcript.fixes) word(s)")
@@ -455,16 +650,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
                 text: text, raw: raw, audioSeconds: audioSeconds, transcribeMs: Double(transcribeMs),
                 delivery: delivery.rawValue)
         }
+        // A closed window re-reads the history when it opens, so a take never pays for it.
+        if windowController?.isVisible == true {
+            store?.lastDictation = LastDictation(text: text, at: Date())
+            if config.history { store?.reloadHistory() }
+        }
         if delivery == .copied {
             hud.flash(symbol: "doc.on.clipboard.fill", "Copied", detail: "⌘V to paste")
         } else {
             hud.hide()
+            if config.learnFromEdits && !sent {
+                editObserver.beginWatching(pastedText: text) { [weak self] corrections in
+                    self?.handleLearnedCorrections(corrections)
+                }
+            }
+        }
+    }
+
+    private func handleLearnedCorrections(_ corrections: [LearnedCorrection]) {
+        guard config.learnFromEdits else { return }
+        var promoted: [LearnedCorrection] = []
+        var vocabularyAdded = false
+
+        for correction in corrections {
+            guard learnedStore.record(correction) else {
+                Log.info("learned candidate (1/2): \"\(correction.wrong)\" → \"\(correction.right)\"")
+                continue
+            }
+
+            let key = correction.wrong.lowercased()
+            let alreadyMapped = config.replacements.keys.contains { $0.lowercased() == key }
+            var changed = false
+
+            if !alreadyMapped {
+                config.replacements[key] = correction.right
+                changed = true
+            }
+            if correction.isUnusualTerm,
+                !config.vocabulary.contains(where: { $0.caseInsensitiveCompare(correction.right) == .orderedSame })
+            {
+                config.vocabulary.append(correction.right)
+                vocabularyAdded = true
+                changed = true
+            }
+            if changed {
+                promoted.append(correction)
+            }
+        }
+
+        learnedStore.save()
+        guard !promoted.isEmpty else { return }
+
+        config.save()
+        if vocabularyAdded {
+            loadVocabularySupport()
+        }
+        refresh()
+
+        for item in promoted {
+            Log.info("learned: \"\(item.wrong)\" → \"\(item.right)\"")
+        }
+        if let first = promoted.first, config.hud {
+            let detail = promoted.count == 1
+                ? "\(first.wrong) → \(first.right)"
+                : "\(first.wrong) → \(first.right) (+\(promoted.count - 1))"
+            hud.flash(symbol: "sparkles", "Learned", detail: detail)
         }
     }
 
     private func applyReplacements(to text: String) -> String {
         var text = text
-        for (phrase, replacement) in config.replacements where !phrase.isEmpty {
+        let ordered = config.replacements
+            .filter { !$0.key.isEmpty }
+            .sorted { $0.key.count > $1.key.count }
+        for (phrase, replacement) in ordered {
             let pattern = "\\b" + NSRegularExpression.escapedPattern(for: phrase) + "\\b"
             guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { continue }
             text = regex.stringByReplacingMatches(
@@ -489,7 +748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         state.hotkeyActive && state.modelReady && state.microphone != "denied"
     }
 
-    /// Publishes the current state to the menu bar icon and to `state.json` for the CLI.
+    /// Publishes the current state to the menu bar icon, the Settings UI, and `state.json`.
     /// The menu itself is built when it opens.
     private func refresh() {
         state.write()
@@ -499,7 +758,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         case .transcribing: icon = .transcribing
         case .idle: icon = config.paused ? .off : isReady ? .idle : .attention
         }
-        statusItem.button?.image = MenuBarIcon.image(for: icon)
+        statusItem?.button?.image = MenuBarIcon.image(for: icon)
+
+        if let store {
+            // Only what changed is published, so an open window redraws no more than it must.
+            func publish<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<AppStore, Value>, _ value: Value) {
+                if store[keyPath: keyPath] != value { store[keyPath: keyPath] = value }
+            }
+            let (label, nsColor) = statusLine()
+            var recording = false
+            var transcribing = false
+            switch phase {
+            case .recording: recording = true
+            case .transcribing: transcribing = true
+            case .idle: break
+            }
+            publish(\.config, config)
+            publish(\.state, state)
+            publish(\.phaseLabel, label)
+            publish(\.statusColor, Color(nsColor: nsColor))
+            publish(\.hotkeyDisplay, hotkey.spec.displayName)
+            publish(\.hotkeyIsModifierOnly, hotkey.spec.isModifierOnly)
+            publish(\.isRecordingDictation, recording)
+            publish(\.isTranscribing, transcribing)
+        }
     }
 
     private func statusLine() -> (String, NSColor) {
@@ -573,7 +855,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         if state.microphone == "denied" {
             menu.addItem(menuItem("Allow Microphone Access…", symbol: "mic.slash", action: #selector(openMicrophoneSettings)))
         }
-        menu.addItem(menuItem("Edit Config…", symbol: "slider.horizontal.3", action: #selector(openConfig)))
+        let loginItem = menuItem("Start at Login", symbol: "sunrise", action: #selector(toggleLoginItem))
+        loginItem.state = LoginItem.isEnabled ? .on : .off
+        menu.addItem(loginItem)
+
+        let openWindow = menuItem("Open Yap", symbol: "macwindow", action: #selector(openHomeTab))
+        menu.addItem(openWindow)
+        let settings = menuItem("Settings…", symbol: "slider.horizontal.3", action: #selector(openSettingsTab))
+        settings.keyEquivalent = ","
+        menu.addItem(settings)
         let quit = menuItem("Quit Yap", symbol: "power", action: #selector(quit))
         quit.keyEquivalent = "q"
         menu.addItem(quit)
@@ -618,6 +908,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
 
     @objc private func copyDictation(_ sender: NSMenuItem) {
         guard let text = sender.representedObject as? String else { return }
+        copyTextToClipboard(text)
+    }
+
+    private func copyTextToClipboard(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         hud.flash(symbol: "doc.on.clipboard.fill", "Copied")
@@ -626,6 +920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
     @objc private func toggleFormat() {
         config.format.toggle()
         Config.persist("format", config.format)
+        refresh()
     }
 
     /// "Auto-Send" ▸ "In <front app>" / "In Every App". Auto-send presses Return after pasting.
@@ -668,6 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         }
         Config.persist("sendApps", config.sendApps)
         Log.info("auto-send \(config.sendApps.contains(bundleID) ? "on" : "off") for \(bundleID)")
+        refresh()
     }
 
     @objc private func toggleSendEverywhere() {
@@ -678,54 +974,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, @unche
         }
         Config.persist("sendApps", config.sendApps)
         Log.info("auto-send in every app \(config.sendApps.contains("*") ? "on" : "off")")
+        refresh()
     }
 
     @objc private func toggleScreenContext() {
         config.screenContext.toggle()
         Config.persist("screenContext", config.screenContext)
         loadVocabularySupport()
+        refresh()
     }
 
     @objc private func toggleSounds() {
         config.sounds.toggle()
         Config.persist("sounds", config.sounds)
+        refresh()
+    }
+
+    @objc private func toggleLoginItem() {
+        store?.setLoginItem(!LoginItem.isEnabled)
     }
 
     @objc private func openAccessibilitySettings() {
-        openSettings("Privacy_Accessibility")
+        openSettingsPane("Privacy_Accessibility")
     }
 
     @objc private func openMicrophoneSettings() {
-        openSettings("Privacy_Microphone")
+        openSettingsPane("Privacy_Microphone")
     }
 
-    private func openSettings(_ pane: String) {
+    private func openSettingsPane(_ pane: String) {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func openConfig() {
-        if !FileManager.default.fileExists(atPath: Paths.config.path) {
-            try? Data("{}\n".utf8).write(to: Paths.config)
+    private func openKeyboardSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func openHomeTab() {
+        openSettings(tab: .home)
+    }
+
+    @objc private func openHistoryTab() {
+        openSettings(tab: .history)
+    }
+
+    @objc private func openSettingsTab() {
+        openSettings(tab: .settings)
+    }
+
+    private func openSettings(tab: AppStore.Tab? = nil) {
+        windowController?.show(tab: tab)
+    }
+
+    /// Ticks the tab that is showing in the View menu.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        let tabs: [Selector: AppStore.Tab] = [
+            #selector(openHomeTab): .home, #selector(openHistoryTab): .history, #selector(openSettingsTab): .settings,
+        ]
+        if let action = menuItem.action, let tab = tabs[action], menuItem.menu?.title == "View" {
+            let showing = windowController?.isVisible == true && store?.showOnboarding == false
+            menuItem.state = showing && store?.selectedTab == tab ? .on : .off
         }
-        NSWorkspace.shared.open(Paths.config)
+        return true
     }
 
     @objc private func quit() {
         try? FileManager.default.removeItem(at: Paths.state)
         NSApp.terminate(nil)
     }
-}
-
-/// What was read from the screen for one take.
-private struct ScreenVocabulary: Sendable {
-    /// Unusual words, checked against the audio when the transcript has a near miss.
-    var terms: [String]
-    /// Keys such as RE-727, matched by their letters and digits.
-    var identifiers: [String]
-    /// Every short phrase on screen by sound, so "Yeah, plugs" can become "yap logs".
-    var phrases: Vocabulary.PhraseIndex
-    var plan: VocabularyPlan?
 }
 
 /// A menu row with a title and a switch, like the Wi-Fi and Bluetooth menus. Flipping it leaves

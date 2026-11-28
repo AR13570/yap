@@ -1,9 +1,9 @@
 import Foundation
 
-/// Cleans up Parakeet's output with plain text rules: spoken commands, filler words, stutters and
-/// spoken lists. Parakeet already punctuates, capitalizes and writes numbers, so this only fixes
-/// what it leaves verbatim. It runs in microseconds, where a language model pass would add
-/// hundreds of milliseconds.
+/// Cleans up Parakeet's output with plain text rules: spoken commands, filler words, false
+/// starts and spoken lists. Parakeet already punctuates, capitalizes and writes most numbers, so
+/// this only fixes what it leaves verbatim. It runs in well under a millisecond, where a
+/// language model pass would add hundreds.
 enum Formatter {
     static func format(_ input: String) -> String {
         var text = input
@@ -11,8 +11,14 @@ enum Formatter {
         text = spokenPunctuation(text)
         text = lineBreaks(text)
         text = fillers.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
+        text = fragments(text)
+        // "like" goes before the repeats it sat between are looked for: "get a like a response".
+        text = fillerLike(text)
+        text = restarts(text)
         text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+        text = fillerWords(text)
         text = spokenNumbers(text)
+        text = quantities(text)
         text = list(text)
         text = spokenSeries(text)
         return tidy(text)
@@ -75,6 +81,191 @@ enum Formatter {
 
     private static let stutters = regex(
         #"\b(i|the|a|an|to|and|but|so|we|it|in|of|for|on|my|you|they|this|with|at|if|or|i'm|it's)(?:\s+\1)+\b"#)
+
+    // MARK: - False starts
+
+    private static let word = regex(#"[A-Za-z0-9]+(?:['’][A-Za-z]+)*"#)
+
+    /// Every two-letter word and abbreviation worth keeping. Anything else that short, in
+    /// lowercase, is the start of a word the speaker abandoned: "th", "ta", "wh".
+    private static let twoLetterWords: Set<String> = [
+        "ad", "ah", "ai", "am", "an", "as", "at", "ax", "be", "by", "cc", "cd", "ci", "cm", "co", "db", "dc", "do",
+        "dr", "eg", "eh", "eu", "ex", "ft", "gb", "go", "ha", "he", "hi", "hm", "hr", "hz", "id", "ie", "if", "in",
+        "ip", "is", "it", "js", "kb", "kg", "km", "la", "lb", "ma", "mb", "me", "mg", "ml", "mm", "mr", "ms", "my",
+        "no", "ny", "of", "oh", "ok", "on", "or", "os", "ox", "oz", "pa", "pc", "pi", "pm", "pr", "pt", "px", "py",
+        "qa", "re", "rs", "sf", "so", "st", "tb", "to", "ts", "tv", "ui", "uk", "um", "uh", "up", "us", "ux", "vm",
+        "vs", "we", "ya", "ye", "yo",
+    ]
+
+    /// Drops the stub of a word the speaker cut off, which Parakeet writes as given:
+    /// "so I think th if you give" → "so I think if you give", "to t test alerts" → "to test alerts".
+    /// A lone letter goes only when the next word or the one after starts with it, so "plan b"
+    /// and "x axis" are safe. Nothing next to a number is touched ("5 km", "v 2").
+    private static func fragments(_ input: String) -> String {
+        let tokens = word.matches(in: input, range: input.fullRange).compactMap { Range($0.range, in: input) }
+        var text = input
+        for index in tokens.indices.reversed() where index + 1 < tokens.count {
+            let token = input[tokens[index]]
+            guard token.count <= 2, token.allSatisfy({ $0.isLowercase }) else { continue }
+            let next = input[tokens[index + 1]]
+            // Only a space may separate the stub from the word that replaced it.
+            guard input[tokens[index].upperBound..<tokens[index + 1].lowerBound] == " ",
+                !next.contains(where: \.isNumber), index == 0 || !input[tokens[index - 1]].contains(where: \.isNumber)
+            else { continue }
+            if token.count == 2 {
+                guard !twoLetterWords.contains(String(token)) else { continue }
+            } else {
+                guard !"aio".contains(token) else { continue }
+                let following = [next] + (index + 2 < tokens.count ? [input[tokens[index + 2]]] : [])
+                guard following.contains(where: { $0.count > 2 && $0.lowercased().hasPrefix(token) }) else { continue }
+            }
+            text.removeSubrange(tokens[index].lowerBound..<tokens[index + 1].lowerBound)
+        }
+        return text
+    }
+
+    private static let alternatives: Set<String> = ["or", "and", "but", "nor", "then", "versus", "not"]
+    private static let numberWordSet: Set<String> = Set(digitWords.keys).union(teenWords.keys).union(tensWords.keys)
+    /// "The the", "a an": the speaker changed article; the second is the one they meant.
+    private static let articleSwitch = regex(#"\b(?:the|a|an)\s+(the|a|an)\b(?=\s+\w)"#)
+    /// "you're you just", "it's it keeps", "your you just": the same subject, started twice.
+    private static let subjectRestart = regex(
+        #"\b(?:(i|you|we|they|he|she|it|that|there)['’](?:m|re|s|ll|d|ve)\s+\1|your\s+(you))\b(?=\s+\w)"#)
+    /// "this was this is": the same subject with the verb corrected.
+    private static let verbRestart = regex(
+        #"\b(i|you|we|they|he|she|it|this|that|there)\s+(?:is|was|are|were|am)\s+(\1\s+(?:is|was|are|were|am))\b"#)
+
+    /// Keeps the second attempt when the speaker starts a phrase twice:
+    /// "you should you should still store it" → "you should still store it",
+    /// "enable it for the enable it for the workspace" → "enable it for the workspace".
+    /// A run of two or more words said twice in a row is a restart; three or more may have a
+    /// word or two of the abandoned attempt in between.
+    private static func restarts(_ input: String) -> String {
+        var text = input
+        var changed = true
+        // Collapsing one restart can bring the halves of another together.
+        var passes = 0
+        while changed, passes < 4 {
+            changed = false
+            passes += 1
+            let tokens = word.matches(in: text, range: text.fullRange).compactMap { Range($0.range, in: text) }
+            let words = tokens.map { text[$0].lowercased() }
+            var removals: [Range<String.Index>] = []
+            var index = 0
+            search: while index < tokens.count {
+                for length in stride(from: min(6, (tokens.count - index) / 2), through: 2, by: -1) {
+                    for gap in 0...(length >= 3 ? 2 : 0) {
+                        let second = index + length + gap
+                        guard second + length <= tokens.count,
+                            words[index..<(index + length)] == words[second..<(second + length)],
+                            // "this one or this one first" offers two things, and "on and on and on"
+                            // is said on purpose; nothing was abandoned.
+                            !words[(index + length)..<second].contains(where: { alternatives.contains($0) }),
+                            length > 2 || !words[index..<(index + length)].contains(where: { alternatives.contains($0) }),
+                            // Counting aloud is not a restart: "one two one two".
+                            !words[index..<(index + length)].contains(where: { numberWordSet.contains($0) || $0.first!.isNumber }),
+                            // A restart stays within a sentence, and a pair of words within a clause.
+                            !text[tokens[index].upperBound..<tokens[second + length - 1].lowerBound].contains(where: {
+                                ".!?;:\n".contains($0) || (length == 2 && $0 == ",")
+                            })
+                        else { continue }
+                        removals.append(tokens[index].lowerBound..<tokens[second].lowerBound)
+                        index = second
+                        changed = true
+                        continue search
+                    }
+                }
+                index += 1
+            }
+            for range in removals.reversed() { text.removeSubrange(range) }
+        }
+        text = articleSwitch.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
+        text = subjectRestart.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1$2")
+        return verbRestart.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$2")
+    }
+
+    // MARK: - Filler words
+
+    private static let like = regex(#"\blike\b"#)
+    /// Words after which "like" is the verb or a comparison, not a filler: "feels like",
+    /// "I like", "would like", "something like".
+    private static let likeKeepers: Set<String> = [
+        "feel", "feels", "felt", "feeling", "look", "looks", "looked", "looking", "sound", "sounds", "sounded",
+        "sounding", "seem", "seems", "seemed", "taste", "tastes", "smell", "smells", "act", "acts", "acted",
+        "behave", "behaves", "work", "works", "worked",
+        "i", "you", "we", "they", "people", "don't", "doesn't", "didn't", "do", "does", "did", "would", "wouldn't",
+        "i'd", "you'd", "we'd", "they'd", "he'd", "she'd", "will", "i'll", "you'll", "we'll", "they'll", "might",
+        "really", "not", "never", "always", "also", "still", "who",
+        "something", "anything", "nothing", "everything", "things", "stuff", "someone", "anyone", "everyone",
+        "more", "much", "exactly", "kinda", "unlike",
+    ]
+    private static let likePointers: Set<String> = ["this", "that", "these", "those"]
+
+    /// "that okay, the user is away": "okay" introducing what someone should understand.
+    private static let quotedOkay = regex(
+        #"(?<!\b(?:is|was|isn't|wasn't|if|whether|hope|all)\s)\bthat,?\s+okay(?:,\s+(?=\w)|\s+(?=(?:the|it|it's|they|there|there's|we|you|i|i'm|he|she|a|an|this|these|those)\b))"#)
+    private static let trailingFiller = regex(#",?\s+(?:i mean|basically)(?=\s*(?:[.!?]|$))"#)
+    /// "So" opening a sentence as a filler. Kept where it carries meaning: "So that…", "So far…",
+    /// "So do I", "So what?".
+    private static let openingSo = regex(
+        #"(?:^\s*|(?<=[.!?] )|(?<=\n))so,?\s+(?!what\s*[?.!]|(?:that|far|long|much|many|be|do|does|did|is|are|was|were|am|can|could|will|would|should|have|has|had)\b)(?=\w)"#)
+    private static let casual: [(NSRegularExpression, String)] = [
+        (regex(#"\bgonna\b"#), "going to"), (regex(#"\bwanna\b"#), "want to"),
+    ]
+
+    /// Takes out words said to hold the floor: "that okay, …", a trailing "I mean" or
+    /// "basically", and "So" opening a sentence. "Gonna" and "wanna" are written out.
+    private static func fillerWords(_ input: String) -> String {
+        var text = quotedOkay.stringByReplacingMatches(in: input, range: input.fullRange, withTemplate: "that ")
+        text = trailingFiller.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
+        text = openingSo.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "")
+        for (pattern, written) in casual {
+            for match in pattern.matches(in: text, range: text.fullRange).reversed() {
+                guard let range = Range(match.range, in: text) else { continue }
+                text.replaceSubrange(range, with: text[range].first!.isUppercase ? capitalizedFirst(written) : written)
+            }
+        }
+        return text
+    }
+
+    /// Drops "like" where it is a filler ("it should like be able to", "for like an hour") and
+    /// keeps it where it means something: after the words in `likeKeepers`, before "to", before
+    /// "this" or "that", before a name ("platforms like Netflix"), and at the end of a sentence
+    /// ("what does it look like?").
+    private static func fillerLike(_ input: String) -> String {
+        var text = input
+        var previousDropped = false
+        var edits: [(Range<String.Index>, String)] = []
+        let matches = like.matches(in: input, range: input.fullRange).compactMap { Range($0.range, in: input) }
+        for range in matches {
+            let before = input[..<range.lowerBound]
+            let after = input[range.upperBound...]
+            let leading = before.reversed().prefix(while: { $0 == " " || $0 == "," })
+            let previous = before.dropLast(leading.count).reversed().prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" })
+            let previousWord = String(previous.reversed()).lowercased().replacingOccurrences(of: "’", with: "'")
+            let opensSentence = before.dropLast(leading.count).last.map { ".!?\n".contains($0) } ?? true
+            let trailing = after.prefix(while: { $0 == " " || $0 == "," })
+            let rest = after.dropFirst(trailing.count)
+            let nextWord = String(rest.prefix(while: { $0.isLetter || $0 == "'" || $0 == "’" }))
+            let endsSentence = rest.first.map { ".!?\n".contains($0) } ?? true
+
+            // A "like" just dropped does not vouch for the next one: "like, like I had".
+            let afterKeeper = likeKeepers.contains(previousWord) && !(previousDropped && previousWord == "like")
+            let isName = nextWord.first?.isUppercase == true && nextWord != "I" && !nextWord.hasPrefix("I'")
+                && !nextWord.hasPrefix("I’")
+            let keep = endsSentence || afterKeeper || nextWord.lowercased() == "to"
+                || (!opensSentence && (likePointers.contains(nextWord.lowercased()) || isName))
+            previousDropped = !keep
+            guard !keep else { continue }
+            // ", like," leaves one comma; otherwise the comma that set the filler off goes with it.
+            let commaBefore = leading.contains(",")
+            let start = commaBefore ? range.lowerBound : input.index(range.lowerBound, offsetBy: -leading.count)
+            let end = input.index(range.upperBound, offsetBy: trailing.count)
+            edits.append((start..<end, commaBefore || leading.isEmpty ? "" : " "))
+        }
+        for (range, replacement) in edits.reversed() { text.replaceSubrange(range, with: replacement) }
+        return text
+    }
 
     // MARK: - Numbers
 
@@ -157,6 +348,41 @@ enum Formatter {
             index += 1
         }
         return groups.count >= 2 ? groups.joined() : nil
+    }
+
+    private static let cardinal =
+        #"(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -](?:one|two|three|four|five|six|seven|eight|nine))?"#
+        + #"|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|(?:a |one )?hundred)"#
+    private static let units =
+        #"(?:seconds?|minutes?|mins?|hours?|days?|weeks?|months?|years?|ms|kb|mb|gb|tb|px|percent|dollars?|bucks)"#
+    /// A number of ten or more before a unit: "thirty-five minutes", "sixty four MB".
+    private static let measured = regex(#"\b("# + cardinal + #")([ -])("# + units + #")\b"#)
+
+    /// Measurements are written in digits: "thirty-five minutes" → "35 minutes", "twenty
+    /// dollars" → "$20", "hundred percent" → "100%". Parakeet writes most numbers as digits
+    /// already; this covers the ones it spells out. Numbers below ten stay words ("two days"),
+    /// as does any number that is not measuring something ("twenty eight pears").
+    private static func quantities(_ input: String) -> String {
+        var text = input
+        for match in measured.matches(in: input, range: input.fullRange).reversed() {
+            guard let whole = Range(match.range, in: text), let number = Range(match.range(at: 1), in: text),
+                let unit = Range(match.range(at: 3), in: text), let value = cardinalValue(String(text[number]))
+            else { continue }
+            switch text[unit].lowercased() {
+            case "percent": text.replaceSubrange(whole, with: "\(value)%")
+            case "dollar", "dollars", "bucks": text.replaceSubrange(whole, with: "$\(value)")
+            default: text.replaceSubrange(number, with: String(value))
+            }
+        }
+        return text
+    }
+
+    private static func cardinalValue(_ words: String) -> Int? {
+        let parts = words.lowercased().split(whereSeparator: { $0 == " " || $0 == "-" }).map(String.init)
+        if parts.last == "hundred" { return 100 }
+        if parts.count == 2, let tens = tensWords[parts[0]], let unit = digitWords[parts[1]] { return tens * 10 + unit }
+        guard parts.count == 1 else { return nil }
+        return teenWords[parts[0]] ?? tensWords[parts[0]].map { $0 * 10 }
     }
 
     // MARK: - Lists

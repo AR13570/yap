@@ -8,11 +8,11 @@ import { sourceHash } from '../scripts/source-hash.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const support = path.join(homedir(), 'Library', 'Application Support', 'yap')
-const app = path.join(support, 'Yap.app')
-const helper = path.join(app, 'Contents', 'MacOS', 'yap-helper')
+const app = process.env.YAP_APP_PATH ?? '/Applications/Yap.app'
+const helper = path.join(app, 'Contents', 'MacOS', 'Yap')
 const buildInfoPath = path.join(support, 'build.json')
 
-const BUNDLE_ID = 'com.yap-dictate.helper'
+const BUNDLE_ID = 'com.yap-dictate.app'
 const configPath = path.join(homedir(), '.config', 'yap', 'config.json')
 const statePath = path.join(support, 'state.json')
 const historyPath = path.join(support, 'history.jsonl')
@@ -23,7 +23,7 @@ const DEFAULTS = {
   hotkey: 'fn',
   paused: false,
   mode: 'hold',
-  model: 'parakeet-v2',
+  model: 'fluid-speech-pro',
   paste: 'auto',
   format: true,
   restoreClipboard: true,
@@ -33,6 +33,7 @@ const DEFAULTS = {
   history: true,
   sendApps: [],
   screenContext: true,
+  learnFromEdits: true,
   vocabulary: [],
   debug: false,
   replacements: {},
@@ -94,7 +95,9 @@ function requireHelper() {
       ? 'yap: Yap was updated; rebuilding the app…'
       : 'yap: building the Yap app. This takes a few minutes the first time.',
   )
-  const build = spawnSync(process.execPath, [path.join(root, 'scripts', 'build-native.mjs')], { stdio: 'inherit' })
+  const build = spawnSync(process.execPath, [path.join(root, 'scripts', 'build-native.mjs'), '--install'], {
+    stdio: 'inherit',
+  })
   if (build.error || build.status !== 0) die('the build failed. The output above says why.')
   return true
 }
@@ -131,9 +134,9 @@ function helperJSON(args, { quiet = false } = {}) {
   return JSON.parse(result.stdout)
 }
 
-/** PIDs of the background daemon (the helper running with no subcommand). */
+/** PIDs of the background daemon (the app running with no subcommand). */
 function daemonPids() {
-  const result = spawnSync('pgrep', ['-f', 'Yap\\.app/Contents/MacOS/yap-helper( daemon)?$'], { encoding: 'utf8' })
+  const result = spawnSync('pgrep', ['-f', 'Yap\\.app/Contents/MacOS/Yap( daemon)?$'], { encoding: 'utf8' })
   return result.stdout.split('\n').filter(Boolean).map(Number)
 }
 

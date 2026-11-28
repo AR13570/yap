@@ -15,8 +15,12 @@ jobs:
         with:
           node-version: 22
 
-      - name: Check the CLI
-        run: node --check bin/yap.js && node bin/yap.js --help
+      - name: Check scripts and CLI
+        run: |
+          node --check bin/yap.js
+          node --check scripts/build-native.mjs
+          node --check scripts/build-dmg.mjs
+          node bin/yap.js --help
 
       - name: Swift tests
         run: swift test --package-path native
@@ -26,8 +30,8 @@ jobs:
 
       - name: Verify the bundle
         run: |
-          APP="$HOME/Library/Application Support/yap/Yap.app"
-          codesign --verify --strict "$APP"
-          "$APP/Contents/MacOS/yap-helper" models
-          "$APP/Contents/MacOS/yap-helper" check-hotkey fn
-          node bin/yap.js doctor || true
+          APP="$PWD/dist/Yap.app"
+          codesign --verify --deep --strict "$APP"
+          "$APP/Contents/MacOS/Yap" models
+          "$APP/Contents/MacOS/Yap" check-hotkey fn
+          YAP_APP_PATH="$APP" node bin/yap.js doctor || true

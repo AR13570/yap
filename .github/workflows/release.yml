@@ -1,0 +1,133 @@
+name: Release DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0). Defaults to v<package.json version>.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, sign, and release Yap DMG
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Resolve release version and tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            PKG_VERSION="$(node -p "require('./package.json').version")"
+            TAG="v${PKG_VERSION}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate signing secrets
+        env:
+          CERT_B64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [[ -z "$CERT_B64" || -z "$CERT_PASS" ]]; then
+            echo "::error::Missing MACOS_CERT_P12_BASE64 or MACOS_CERT_PASSWORD repository secrets."
+            exit 1
+          fi
+
+      - name: Import Developer ID certificate into temporary keychain
+        id: keychain
+        env:
+          CERT_B64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          CERT_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/yap-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          echo "::add-mask::$KEYCHAIN_PASS"
+          echo "$CERT_B64" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "::error::No 'Developer ID Application' identity found in imported certificate."
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+            exit 1
+          fi
+          echo "Loaded signing identity: $IDENTITY"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+          echo "keychain=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+          echo "cert=$CERT_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Run Swift tests
+        run: swift test --package-path native
+
+      - name: Build and sign Yap.app + DMG
+        env:
+          YAP_VERSION: ${{ steps.meta.outputs.version }}
+          YAP_CODESIGN_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          YAP_REQUIRE_SIGNING: '1'
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ -n "$APPLE_ID" && -n "$APPLE_APP_SPECIFIC_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+            export YAP_NOTARIZE=1
+          fi
+          npm run build:dmg
+
+      - name: Verify signed app and DMG
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/Yap.app
+          codesign -dvv dist/Yap.app
+          codesign --verify --verbose=2 "dist/Yap-${VERSION}-arm64.dmg"
+          codesign -dvv "dist/Yap-${VERSION}-arm64.dmg"
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          DMG="dist/Yap-${VERSION}-arm64.dmg"
+          SUMS="dist/SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$SUMS" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SUMS" \
+              --title "Yap ${TAG}" \
+              --generate-notes
+          fi
+
+      - name: Clean up temporary keychain and certificate
+        if: always()
+        run: |
+          rm -f "${{ steps.keychain.outputs.cert }}"
+          if [[ -n "${{ steps.keychain.outputs.keychain }}" ]]; then
+            security delete-keychain "${{ steps.keychain.outputs.keychain }}" || true
+          fi

@@ -1,0 +1,2348 @@
+import AppKit
+import SwiftUI
+
+/// Observable bridge between `AppDelegate` and the native macOS window.
+/// Used exclusively on the main thread, matching `AppDelegate` and `HUDModel`.
+final class AppStore: ObservableObject {
+    enum Tab: String, CaseIterable, Identifiable {
+        case home = "Home"
+        case history = "History"
+        case settings = "Settings"
+
+        var id: String { rawValue }
+    }
+
+    @Published var selectedTab: Tab = .home
+    @Published var config: Config
+    @Published var state: DaemonState
+    @Published var phaseLabel: String = "Starting…"
+    @Published var statusColor: Color = .orange
+    @Published var isRecordingDictation: Bool = false
+    @Published var isTranscribing: Bool = false
+    @Published var loginItemEnabled: Bool = LoginItem.isEnabled
+    @Published var loginItemNote: String? = nil
+    @Published var fnKeyFree: Bool = SystemChecks.isFnKeyFree
+    @Published private(set) var historyEntries: [HistoryEntry] = []
+    /// The history grouped by day, with dates parsed once rather than on every redraw.
+    @Published private(set) var historyDays: [HistoryDay] = []
+    @Published private(set) var stats = DictationStats()
+    /// The latest take, kept only in memory so the window can show it landing.
+    @Published var lastDictation: LastDictation?
+    @Published var hotkeyDisplay: String = "fn"
+    @Published var hotkeyIsModifierOnly: Bool = true
+    @Published var hotkeyError: String? = nil
+    @Published var modelCacheStamp: Int = 0
+    @Published var showOnboarding: Bool = false
+    @Published var onboardingStep = 0
+
+    /// Pins the walkthrough's demo to one moment, for rendering previews.
+    var pinnedDemoPhase: DictationDemoPhase?
+
+    // Callbacks wired by AppDelegate
+    var onTogglePaused: ((Bool) -> Void)?
+    var onApplyConfig: ((Config) -> Void)?
+    var onSelectModel: ((ModelID) -> Void)?
+    var onSuspendHotkey: ((Bool) -> Void)?
+    var onRequestAccessibility: (() -> Void)?
+    var onRequestMicrophone: (() -> Void)?
+    var onOpenSystemSettings: ((String) -> Void)?
+    var onOpenKeyboardSettings: (() -> Void)?
+    var onCopyText: ((String) -> Void)?
+    var levelProvider: (() -> Float)?
+
+    init(config: Config, state: DaemonState) {
+        self.config = config
+        self.state = state
+        self.showOnboarding = !UserDefaults.standard.bool(forKey: "yap.completedOnboarding")
+        setHistory(History.entries(limit: 200))
+    }
+
+    func completeOnboarding() {
+        UserDefaults.standard.set(true, forKey: "yap.completedOnboarding")
+        withAnimation(.snappy(duration: 0.3)) {
+            showOnboarding = false
+        }
+    }
+
+    func reopenOnboarding() {
+        onboardingStep = 0
+        withAnimation(.snappy(duration: 0.3)) {
+            showOnboarding = true
+        }
+    }
+
+    func reloadHistory() {
+        setHistory(History.entries(limit: 200))
+    }
+
+    /// Regrouped every time, since "Today" moves on at midnight, but published only on a change.
+    func setHistory(_ entries: [HistoryEntry], now: Date = Date()) {
+        let days = HistoryDay.group(entries, now: now)
+        if entries != historyEntries { historyEntries = entries }
+        if days != historyDays {
+            historyDays = days
+            stats = DictationStats(days: days)
+        }
+    }
+
+    func refreshSystemChecks() {
+        let loginItem = LoginItem.isEnabled
+        if loginItemEnabled != loginItem { loginItemEnabled = loginItem }
+        let fnFree = SystemChecks.isFnKeyFree
+        if fnKeyFree != fnFree { fnKeyFree = fnFree }
+        modelCacheStamp &+= 1
+    }
+
+    func setLoginItem(_ enabled: Bool) {
+        if let error = LoginItem.setEnabled(enabled) {
+            loginItemNote = error.localizedDescription
+        } else {
+            loginItemNote = nil
+        }
+        loginItemEnabled = LoginItem.isEnabled
+    }
+
+    func updateConfig(_ mutate: (inout Config) -> Void) {
+        var next = config
+        mutate(&next)
+        guard next != config else { return }
+        config = next
+        onApplyConfig?(next)
+    }
+
+    func clearHistory() {
+        History.clear()
+        setHistory([])
+    }
+
+    var usesFnKey: Bool {
+        let parts = config.hotkey.lowercased().split(separator: "+")
+        return parts.contains("fn") || parts.contains("globe")
+    }
+
+    /// macOS is set to do something else with fn, which would fire alongside Yap.
+    var fnKeyConflict: Bool { usesFnKey && !fnKeyFree }
+
+    var needsPermission: Bool {
+        !state.accessibility || state.microphone != "granted" || fnKeyConflict
+    }
+}
+
+struct LastDictation: Equatable {
+    let text: String
+    let at: Date
+}
+
+/// One dictation with its date already parsed.
+struct HistoryItem: Identifiable, Equatable {
+    let entry: HistoryEntry
+    let date: Date?
+    let time: String
+    /// The time for today's dictations and the date for older ones.
+    let stamp: String
+
+    var id: String { entry.id }
+}
+
+struct HistoryDay: Identifiable, Equatable {
+    let title: String
+    var items: [HistoryItem]
+
+    var id: String { title }
+
+    /// Groups entries (newest first) under "Today", "Yesterday" and then dated headings.
+    static func group(_ entries: [HistoryEntry], now: Date = Date(), calendar: Calendar = .current) -> [HistoryDay] {
+        var days: [HistoryDay] = []
+        for entry in entries {
+            let date = entry.date
+            let title = date.map { Self.title(for: $0, now: now, calendar: calendar) } ?? "Earlier"
+            let time = date?.formatted(date: .omitted, time: .shortened) ?? ""
+            let stamp = title == "Today" ? time : date?.formatted(.dateTime.month(.abbreviated).day()) ?? ""
+            let item = HistoryItem(entry: entry, date: date, time: time, stamp: stamp)
+            if days.last?.title == title {
+                days[days.count - 1].items.append(item)
+            } else {
+                days.append(HistoryDay(title: title, items: [item]))
+            }
+        }
+        return days
+    }
+
+    private static func title(for date: Date, now: Date, calendar: Calendar) -> String {
+        let days = calendar.dateComponents(
+            [.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)
+        ).day ?? 0
+        if days == 0 { return "Today" }
+        if days == 1 { return "Yesterday" }
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            return date.formatted(.dateTime.weekday(.wide).month(.wide).day())
+        }
+        return date.formatted(.dateTime.month(.wide).day().year())
+    }
+}
+
+/// The numbers on Home: today's dictations, or the recent ones on a day without any.
+struct DictationStats: Equatable {
+    var title = "Today"
+    var dictations = 0
+    var words = 0
+    var averageMs: Int?
+
+    init() {}
+
+    init(days: [HistoryDay]) {
+        let today = days.first { $0.title == "Today" }?.items ?? []
+        let items = today.isEmpty ? days.flatMap(\.items) : today
+        title = today.isEmpty ? "Recently" : "Today"
+        dictations = items.count
+        words = items.reduce(0) { $0 + $1.entry.text.split(whereSeparator: \.isWhitespace).count }
+        let timings = items.compactMap(\.entry.transcribeMs)
+        averageMs = timings.isEmpty ? nil : Int((timings.reduce(0, +) / Double(timings.count)).rounded())
+    }
+}
+
+/// Where the top bar sits, measured from the real title bar so everything in it shares the
+/// traffic lights' centre line on every macOS version.
+struct WindowChrome: Equatable {
+    var barHeight: CGFloat = 40
+    /// Where content may begin, to the right of the traffic lights.
+    var leadingInset: CGFloat = 80
+
+    static func measure(_ window: NSWindow) -> WindowChrome {
+        guard let close = window.standardWindowButton(.closeButton),
+            let zoom = window.standardWindowButton(.zoomButton)
+        else { return WindowChrome() }
+        let closeFrame = close.convert(close.bounds, to: nil)
+        let zoomFrame = zoom.convert(zoom.bounds, to: nil)
+        let centre = window.frame.height - closeFrame.midY
+        guard centre > 8, centre < 40 else { return WindowChrome() }
+        return WindowChrome(barHeight: (centre * 2).rounded(), leadingInset: zoomFrame.maxX + 10)
+    }
+}
+
+/// Hosts the frameless, vibrant native macOS `Yap` window.
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    private var window: NSWindow?
+    private let store: AppStore
+    private let onVisibilityChange: (Bool) -> Void
+
+    init(store: AppStore, onVisibilityChange: @escaping (Bool) -> Void) {
+        self.store = store
+        self.onVisibilityChange = onVisibilityChange
+    }
+
+    var isVisible: Bool { window?.isVisible == true }
+
+    func show(tab: AppStore.Tab? = nil) {
+        if let tab { store.selectedTab = tab }
+        store.refreshSystemChecks()
+        store.reloadHistory()
+
+        if let window {
+            onVisibilityChange(true)
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let window = Self.makeWindow()
+        let hosting = NSHostingController(
+            rootView: MainWindowView(store: store, chrome: WindowChrome.measure(window)))
+        // Prevent SwiftUI from locking the window's height or extending scroll views (like Form)
+        // upward into the transparent title bar over the tab switcher.
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        window.contentViewController = hosting
+        window.contentMinSize = NSSize(width: 580, height: 340)
+        window.contentMaxSize = NSSize(width: 920, height: 640)
+        window.setContentSize(Self.defaultSize)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        if !window.setFrameUsingName("YapWindowV4") {
+            window.center()
+        }
+        window.setFrameAutosaveName("YapWindowV4")
+        self.window = window
+
+        onVisibilityChange(true)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    static let defaultSize = NSSize(width: 680, height: 400)
+
+    /// The bare window: glass all the way to the edges, with the traffic lights over it.
+    static func makeWindow() -> NSWindow {
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: defaultSize),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false)
+        window.title = "Yap"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        // An empty compact toolbar is the native way to a taller title bar: macOS itself then
+        // centres the traffic lights in it, and the top bar is measured to match.
+        window.toolbar = NSToolbar(identifier: "YapWindow")
+        window.toolbarStyle = .unifiedCompact
+        window.isMovableByWindowBackground = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        // The green button zooms; a full-screen window would only stretch a compact layout.
+        window.collectionBehavior.insert(.fullScreenNone)
+        window.layoutIfNeeded()
+        return window
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onVisibilityChange(false)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        store.refreshSystemChecks()
+        store.reloadHistory()
+    }
+}
+
+// MARK: - Materials and tokens
+
+private struct VisualEffectSurface: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .hudWindow
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}
+
+/// Charcoal glass in dark mode, warm paper in light mode. Everything else is a tint of
+/// white or black laid over that, so the vibrancy keeps showing through.
+private enum Surface {
+    static func windowTint(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(white: 0.135).opacity(0.72) : Palette.paper(.light).opacity(0.88)
+    }
+
+    /// The recessed pane on the right.
+    static func stage(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)
+    }
+
+    /// The little windows that sit on the stage.
+    static func card(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(white: 0.115) : Color(white: 0.995)
+    }
+
+    static func control(_ scheme: ColorScheme, hovering: Bool = false, pressed: Bool = false) -> Color {
+        if scheme == .dark { return Color.white.opacity(pressed ? 0.18 : hovering ? 0.14 : 0.1) }
+        return pressed ? Color(white: 0.9) : Color.white.opacity(hovering ? 1 : 0.8)
+    }
+
+    /// A hover wash for rows and quiet buttons.
+    static func wash(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.05)
+    }
+
+    static func hairline(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.1)
+    }
+
+    static func faintHairline(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
+    }
+
+    /// The silver sheen on headlines, falling away toward the lower right.
+    static func display(_ scheme: ColorScheme) -> LinearGradient {
+        let ink: Color = scheme == .dark ? .white : .black
+        return LinearGradient(
+            colors: [ink.opacity(scheme == .dark ? 0.98 : 0.9), ink.opacity(scheme == .dark ? 0.6 : 0.56)],
+            startPoint: UnitPoint(x: 0.25, y: 0), endPoint: UnitPoint(x: 0.85, y: 1))
+    }
+}
+
+// MARK: - The caret
+
+/// Fades whatever it wraps in and out like a text caret. Holds steady when the window is not
+/// key, as a real caret does, and when Reduce Motion is on.
+private struct Blink<Content: View>: View {
+    @Environment(\.controlActiveState) private var activeState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        let blinking = activeState == .key && !reduceMotion
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !blinking)) { timeline in
+            let time = timeline.date.timeIntervalSinceReferenceDate
+            content.opacity(blinking ? 0.25 + 0.75 * (0.5 + 0.5 * cos(time * 2 * .pi / 1.1)) : 1)
+        }
+    }
+}
+
+private struct CaretMetrics {
+    var width: CGFloat
+    var height: CGFloat
+    /// How far the caret hangs below the baseline.
+    var drop: CGFloat
+    var gap: CGFloat
+
+    static let display = CaretMetrics(width: 3, height: 31, drop: 5.5, gap: 4)
+    static let body = CaretMetrics(width: 1.5, height: 14, drop: 3, gap: 1.5)
+
+    /// A template image, so it can sit inline at the end of a line of text.
+    @MainActor var image: Image {
+        let key = "\(width)x\(height)+\(gap)"
+        if let cached = Self.cache[key] { return Image(nsImage: cached) }
+        let (width, height, gap) = (width, height, gap)
+        let image = NSImage(size: NSSize(width: width + gap, height: height), flipped: false) { _ in
+            NSColor.black.setFill()
+            let rect = NSRect(x: gap, y: 0, width: width, height: height)
+            NSBezierPath(roundedRect: rect, xRadius: width / 2, yRadius: width / 2).fill()
+            return true
+        }
+        image.isTemplate = true
+        Self.cache[key] = image
+        return Image(nsImage: image)
+    }
+
+    @MainActor private static var cache: [String: NSImage] = [:]
+}
+
+/// Text that ends in Yap's orange caret, wherever the last line happens to break.
+private struct CaretText<Style: ShapeStyle>: View {
+    let text: String
+    let metrics: CaretMetrics
+    let style: Style
+    var caretColor: Color = Palette.accent
+
+    var body: some View {
+        let caret = Text(metrics.image.renderingMode(.template)).baselineOffset(-metrics.drop)
+        // Two identical layouts: one draws the words, the other only the caret, so the caret
+        // can blink on its own.
+        ZStack {
+            Text("\(Text(verbatim: text))\(caret.foregroundStyle(.clear))")
+                .foregroundStyle(style)
+            Blink {
+                Text("\(Text(verbatim: text).foregroundStyle(.clear))\(caret.foregroundStyle(caretColor))")
+            }
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// The caret on its own, in an empty field.
+private struct CaretMark: View {
+    var metrics = CaretMetrics.body
+
+    var body: some View {
+        Blink {
+            Capsule().fill(Palette.accent).frame(width: metrics.width, height: metrics.height)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Controls
+
+private struct MatteButtonStyle: ButtonStyle {
+    var prominent = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        MatteButtonBody(configuration: configuration, prominent: prominent)
+    }
+}
+
+private struct MatteButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let prominent: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+
+    var body: some View {
+        let pressed = configuration.isPressed
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        configuration.label
+            .font(.system(size: 12.5, weight: prominent ? .semibold : .medium))
+            // Ink on orange: white on this orange is too faint to read at this size.
+            .foregroundStyle(prominent ? Palette.ink(.light) : Color.primary.opacity(0.92))
+            .lineLimit(1)
+            .padding(.horizontal, 13)
+            .frame(height: 26)
+            .background {
+                if prominent {
+                    shape.fill(Palette.accent)
+                        .overlay(shape.fill(Color.white.opacity(pressed ? 0 : hovering ? 0.14 : 0)))
+                        .overlay(shape.fill(Color.black.opacity(pressed ? 0.12 : 0)))
+                } else {
+                    shape.fill(Surface.control(scheme, hovering: hovering, pressed: pressed))
+                }
+            }
+            .overlay {
+                // A lit top edge in dark mode, a soft outline in light mode.
+                if scheme == .dark || prominent {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(prominent ? 0.4 : 0.16), Color.white.opacity(0.04)],
+                            startPoint: .top, endPoint: .bottom), lineWidth: 0.5)
+                } else {
+                    shape.strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5)
+                }
+            }
+            .shadow(color: .black.opacity(scheme == .dark ? 0.22 : 0.07), radius: 0.75, y: 0.5)
+            .opacity(isEnabled ? 1 : 0.4)
+            .contentShape(shape)
+            .onHover { hovering = $0 && isEnabled }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .animation(.easeOut(duration: 0.08), value: pressed)
+    }
+}
+
+/// A key off the keyboard, for showing the hotkey.
+private struct Keycap: View {
+    let label: String
+    var pressed = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+        Text(label)
+            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+            .foregroundStyle(Color.primary.opacity(0.9))
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 7)
+            .frame(minWidth: 24, minHeight: 21)
+            .background(shape.fill(Surface.control(scheme, hovering: scheme == .dark)))
+            .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+            // The lip of the key, which closes up when it is held.
+            .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.2), radius: 0, y: pressed ? 0 : 1)
+            .offset(y: pressed ? 1 : 0)
+            .animation(.easeOut(duration: 0.1), value: pressed)
+    }
+}
+
+/// A quiet button with no chrome until the pointer is over it.
+private struct QuietButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        QuietButtonBody(configuration: configuration)
+    }
+}
+
+private struct QuietButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        configuration.label
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(shape.fill(Surface.wash(scheme)).opacity(hovering || configuration.isPressed ? 1 : 0))
+            .opacity(configuration.isPressed ? 0.7 : 1)
+            .contentShape(shape)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
+
+/// A small selectable chip, for the hotkey presets.
+private struct ChipButtonStyle: ButtonStyle {
+    var selected: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        ChipBody(configuration: configuration, selected: selected)
+    }
+}
+
+private struct ChipBody: View {
+    let configuration: ButtonStyleConfiguration
+    let selected: Bool
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+        configuration.label
+            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+            .foregroundStyle(selected ? Palette.accent : Color.primary.opacity(0.85))
+            .padding(.horizontal, 7)
+            .frame(minWidth: 24, minHeight: 21)
+            .background(
+                shape.fill(
+                    selected
+                        ? Palette.accent.opacity(scheme == .dark ? 0.2 : 0.14)
+                        : Surface.control(scheme, hovering: hovering, pressed: configuration.isPressed)))
+            .overlay(
+                shape.strokeBorder(selected ? Palette.accent.opacity(0.55) : Surface.hairline(scheme), lineWidth: 0.5))
+            .contentShape(shape)
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
+
+// MARK: - Window root
+
+struct MainWindowView: View {
+    @ObservedObject var store: AppStore
+    let chrome: WindowChrome
+    @Environment(\.colorScheme) private var scheme
+
+    init(store: AppStore, chrome: WindowChrome = WindowChrome()) {
+        self.store = store
+        self.chrome = chrome
+    }
+
+    var body: some View {
+        ZStack {
+            VisualEffectSurface(material: .hudWindow, blendingMode: .behindWindow)
+            Surface.windowTint(scheme)
+            // Light falling on the top of the glass.
+            LinearGradient(
+                colors: [Color.white.opacity(scheme == .dark ? 0.04 : 0.3), .clear],
+                startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.45)
+            )
+            .allowsHitTesting(false)
+
+            if store.showOnboarding {
+                OnboardingView(store: store)
+                    .transition(.opacity)
+            } else {
+                VStack(spacing: 0) {
+                    TopBar(store: store, chrome: chrome)
+                    ZStack {
+                        switch store.selectedTab {
+                        case .home:
+                            HomeView(store: store).transition(.opacity)
+                        case .history:
+                            HistoryView(store: store).transition(.opacity)
+                        case .settings:
+                            SettingsView(store: store).transition(.opacity)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .animation(.easeOut(duration: 0.14), value: store.selectedTab)
+                }
+                .transition(.opacity)
+            }
+        }
+        .ignoresSafeArea()
+        .tint(Palette.accent)
+    }
+}
+
+// MARK: - Top bar
+
+private struct TopBar: View {
+    @ObservedObject var store: AppStore
+    let chrome: WindowChrome
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 8) {
+                Spacer(minLength: chrome.leadingInset)
+                StatusLabel(store: store)
+                    .frame(maxWidth: 182, alignment: .trailing)
+                Toggle(
+                    "Yap",
+                    isOn: Binding(
+                        get: { !store.config.paused },
+                        set: { store.onTogglePaused?(!$0) }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .help(store.config.paused ? "Turn Yap on" : "Turn Yap off")
+            }
+            .padding(.trailing, 14)
+
+            TabSwitcher(selection: $store.selectedTab)
+        }
+        .frame(height: chrome.barHeight)
+        .zIndex(10)
+        .overlay(alignment: .bottom) {
+            // Only the scrolling tabs need an edge to scroll under.
+            Rectangle()
+                .fill(Surface.faintHairline(scheme))
+                .frame(height: 0.5)
+                .opacity(store.selectedTab == .home ? 0 : 1)
+                .animation(.easeOut(duration: 0.14), value: store.selectedTab)
+        }
+    }
+}
+
+private struct StatusLabel: View {
+    @ObservedObject var store: AppStore
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(store.isRecordingDictation ? Palette.accent : store.statusColor)
+                .frame(width: 6, height: 6)
+            Text(store.phaseLabel)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Status: \(store.phaseLabel)")
+    }
+}
+
+private struct TabSwitcher: View {
+    @Binding var selection: AppStore.Tab
+    @Environment(\.colorScheme) private var scheme
+    @Namespace private var thumb
+    @State private var hovered: AppStore.Tab?
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ForEach(AppStore.Tab.allCases) { tab in
+                let active = selection == tab
+                Button {
+                    withAnimation(.snappy(duration: 0.24)) { selection = tab }
+                } label: {
+                    Text(tab.rawValue)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(
+                            active ? Color.primary : hovered == tab ? Color.primary.opacity(0.8) : Color.secondary
+                        )
+                        .frame(width: 66, height: 22)
+                        .background {
+                            if active {
+                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                    .fill(scheme == .dark ? Color.white.opacity(0.13) : Color.white)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                            .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
+                                    )
+                                    .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.1), radius: 1, y: 0.5)
+                                    .matchedGeometryEffect(id: "thumb", in: thumb)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 ? tab : (hovered == tab ? nil : hovered) }
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                .fill(scheme == .dark ? Color.black.opacity(0.22) : Color.black.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
+        )
+        .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+// MARK: - Hero
+
+/// The big headline and the line under it, shared by the walkthrough and Home.
+private struct Hero<Actions: View>: View {
+    let title: String
+    let subtitle: String
+    var caretColor: Color = Palette.accent
+    @ViewBuilder var actions: Actions
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 11) {
+            CaretText(text: title, metrics: .display, style: Surface.display(scheme), caretColor: caretColor)
+                .font(.system(size: 30, weight: .bold))
+                .tracking(-0.75)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+
+            Text(subtitle)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
+                .frame(maxWidth: 292)
+                .fixedSize(horizontal: false, vertical: true)
+
+            actions
+        }
+        .padding(.horizontal, 26)
+        .id(title)
+        .transition(.opacity.combined(with: .offset(y: 5)))
+    }
+}
+
+// MARK: - Walkthrough
+
+private struct OnboardingView: View {
+    @ObservedObject var store: AppStore
+    private let stepCount = 3
+
+    private var step: Int { min(max(store.onboardingStep, 0), stepCount - 1) }
+
+    private var headline: String {
+        switch step {
+        case 0: return "Your Mac just\nlearned to listen"
+        case 1: return store.needsPermission ? "Two quick\npermissions" : "You’re\nall set"
+        default: return "Hold \(store.hotkeyDisplay).\nJust talk."
+        }
+    }
+
+    private var subtitle: String {
+        switch step {
+        case 0:
+            return "Hold a key, speak, and your words land right where you’re typing. "
+                + "Transcribed on this Mac in about 50 ms."
+        case 1:
+            return store.needsPermission
+                ? "Accessibility lets Yap notice your key and paste for you. "
+                    + "The microphone is only on while you hold the key."
+                : "Yap can hear your key and your voice. Nothing you say leaves this Mac."
+        default:
+            return "Try it now. Let go and your words land at the cursor. "
+                + "Tap Space while holding to keep talking hands-free."
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ZStack {
+                Hero(title: headline, subtitle: subtitle) {}
+                    .padding(.bottom, 26)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .overlay(alignment: .bottom) { bottomBar }
+
+            Stage {
+                switch step {
+                case 1: PermissionsStage(store: store).transition(.opacity)
+                default: DictationStage(store: store, scripted: step == 0).transition(.opacity)
+                }
+            }
+            .frame(width: 288)
+            .padding(8)
+        }
+        .animation(.snappy(duration: 0.3), value: step)
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                ForEach(0..<stepCount, id: \.self) { index in
+                    Button {
+                        store.onboardingStep = index
+                    } label: {
+                        Capsule()
+                            .fill(Color.primary.opacity(index == step ? 0.9 : 0.24))
+                            .frame(width: index == step ? 16 : 5, height: 5)
+                            .frame(height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Step \(index + 1) of \(stepCount)")
+                    .accessibilityAddTraits(index == step ? .isSelected : [])
+                }
+            }
+
+            Spacer()
+
+            if step > 0 {
+                Button("Back") { store.onboardingStep = step - 1 }
+                    .buttonStyle(MatteButtonStyle())
+                    .transition(.opacity)
+            }
+
+            Button(step < stepCount - 1 ? "Next" : "Start Using Yap") {
+                if step < stepCount - 1 {
+                    store.onboardingStep = step + 1
+                } else {
+                    store.completeOnboarding()
+                }
+            }
+            .buttonStyle(MatteButtonStyle(prominent: step == stepCount - 1))
+            .keyboardShortcut(.defaultAction)
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 12)
+        .padding(.bottom, 16)
+    }
+}
+
+// MARK: - Home
+
+private struct HomeView: View {
+    @ObservedObject var store: AppStore
+
+    private enum Status {
+        case listening, transcribing, off, modelFailed, needsAccessibility, needsMicrophone, fnKeyTaken, loading, ready
+    }
+
+    private var status: Status {
+        if store.isRecordingDictation { return .listening }
+        if store.isTranscribing { return .transcribing }
+        if store.config.paused { return .off }
+        if !store.state.accessibility { return .needsAccessibility }
+        if store.state.microphone != "granted" { return .needsMicrophone }
+        if store.fnKeyConflict { return .fnKeyTaken }
+        if !store.state.modelReady { return store.state.error == nil ? .loading : .modelFailed }
+        return .ready
+    }
+
+    private var title: String {
+        switch status {
+        case .listening: return "Listening"
+        case .transcribing: return "Writing\nit down"
+        case .off: return "Yap is\nswitched off"
+        case .modelFailed: return "The model\ndidn’t load"
+        case .needsAccessibility, .needsMicrophone, .fnKeyTaken: return "One step\nto go"
+        case .loading: return "Warming up"
+        case .ready: return "\(store.config.mode == .hold ? "Hold" : "Press") \(store.hotkeyDisplay).\nJust talk."
+        }
+    }
+
+    private var subtitle: String {
+        let key = store.hotkeyDisplay
+        switch status {
+        case .listening:
+            return store.config.mode == .hold
+                ? "Let go of \(key) and your words land at the cursor."
+                : "Press \(key) again and your words land at the cursor."
+        case .transcribing:
+            return "Your words are on their way to the cursor."
+        case .off:
+            return "\(key) works as usual until you switch Yap back on."
+        case .modelFailed:
+            return store.state.error ?? "Yap couldn’t load its speech model."
+        case .needsAccessibility:
+            return "Allow Accessibility so Yap can notice \(key) and paste into your apps."
+        case .needsMicrophone:
+            return "Allow the microphone so Yap can hear you while \(key) is held."
+        case .fnKeyTaken:
+            return "macOS is also using the fn key. In Keyboard settings, set “Press 🌐 key to” to Do Nothing."
+        case .loading:
+            let phase = store.state.phase
+            return phase.prefix(1).uppercased() + phase.dropFirst() + ". This takes a few seconds."
+        case .ready:
+            if store.config.mode == .hold && store.hotkeyIsModifierOnly {
+                return "Your words land right at the cursor. Tap Space while holding to go hands-free."
+            }
+            return "Your words land right at the cursor, in whatever app you’re using."
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ZStack {
+                Hero(title: title, subtitle: subtitle, caretColor: status == .off ? .secondary : Palette.accent) {
+                    action.padding(.top, 5)
+                }
+                .padding(.bottom, 30)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .overlay(alignment: .bottom) { bottomBar }
+            .animation(.snappy(duration: 0.28), value: title)
+
+            Stage {
+                if store.needsPermission {
+                    PermissionsStage(store: store, leads: false).transition(.opacity)
+                } else if store.historyEntries.isEmpty {
+                    DictationStage(store: store, scripted: false).transition(.opacity)
+                } else {
+                    RecentStage(store: store).transition(.opacity)
+                }
+            }
+            .frame(width: 288)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 8)
+            .animation(.snappy(duration: 0.3), value: store.needsPermission)
+            .animation(.snappy(duration: 0.3), value: store.historyEntries.isEmpty)
+        }
+    }
+
+    @ViewBuilder private var action: some View {
+        switch status {
+        case .off:
+            Button("Switch On") { store.onTogglePaused?(false) }
+                .buttonStyle(MatteButtonStyle())
+        case .needsAccessibility:
+            Button("Allow Accessibility…") {
+                store.onRequestAccessibility?()
+                store.onOpenSystemSettings?("Privacy_Accessibility")
+            }
+            .buttonStyle(MatteButtonStyle(prominent: true))
+        case .needsMicrophone:
+            Button(store.state.microphone == "not requested" ? "Allow Microphone" : "Open Microphone Settings…") {
+                if store.state.microphone == "not requested" {
+                    store.onRequestMicrophone?()
+                } else {
+                    store.onOpenSystemSettings?("Privacy_Microphone")
+                }
+            }
+            .buttonStyle(MatteButtonStyle(prominent: true))
+        case .fnKeyTaken:
+            Button("Open Keyboard Settings…") { store.onOpenKeyboardSettings?() }
+                .buttonStyle(MatteButtonStyle(prominent: true))
+        case .modelFailed:
+            Button("Try Again") {
+                if let model = ModelID(rawValue: store.config.model) { store.onSelectModel?(model) }
+            }
+            .buttonStyle(MatteButtonStyle())
+        case .listening, .transcribing, .loading, .ready:
+            EmptyView()
+        }
+    }
+
+    /// The two things worth knowing at a glance, each a shortcut to where it is changed.
+    private var bottomBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                store.selectedTab = .settings
+            } label: {
+                HStack(spacing: 7) {
+                    Keycap(label: store.hotkeyDisplay, pressed: store.isRecordingDictation && store.config.mode == .hold)
+                    Text(store.config.mode == .hold ? "Hold to talk" : "Press to talk")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(QuietButtonStyle())
+            .help("Change the dictation key")
+
+            Spacer(minLength: 4)
+
+            Button {
+                store.selectedTab = .settings
+            } label: {
+                HStack(spacing: 6) {
+                    if !store.state.modelReady && store.state.error == nil {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(ModelID(rawValue: store.state.model)?.displayName ?? store.state.model)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(minHeight: 21)
+            }
+            .buttonStyle(QuietButtonStyle())
+            .help("Change the speech model")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.bottom, 12)
+    }
+}
+
+// MARK: - The stage
+
+/// The recessed pane on the right, where little windows show what Yap is doing.
+private struct Stage<Content: View>: View {
+    @ViewBuilder var content: Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        ZStack { content }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                shape.fill(
+                    Surface.stage(scheme)
+                        .shadow(.inner(color: .black.opacity(scheme == .dark ? 0.28 : 0.07), radius: 3, y: 1)))
+            )
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5))
+    }
+}
+
+/// A small window drawn on the stage.
+private struct MiniWindow<Header: View, Content: View>: View {
+    var lifted = true
+    @ViewBuilder var header: Header
+    @ViewBuilder var content: Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .padding(.horizontal, 10)
+                .frame(height: 27)
+            Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+            content
+        }
+        .background(shape.fill(Surface.card(scheme)))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .shadow(
+            color: .black.opacity(scheme == .dark ? (lifted ? 0.42 : 0.24) : (lifted ? 0.13 : 0.07)),
+            radius: lifted ? 16 : 8, y: lifted ? 8 : 3)
+    }
+}
+
+/// Three grey dots and a centred title.
+private struct MiniTitleBar: View {
+    let title: String
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 4.5) {
+                ForEach(0..<3, id: \.self) { _ in
+                    Circle().fill(Color.primary.opacity(0.17)).frame(width: 6.5, height: 6.5)
+                }
+                Spacer()
+            }
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+enum DictationDemoPhase: Equatable {
+    case waiting, listening, transcribing, landed
+}
+
+/// A message being written by voice: the pill listens, then the words land at the caret.
+/// In the walkthrough it plays a canned take on a loop; otherwise it shows your own.
+private struct DictationStage: View {
+    @ObservedObject var store: AppStore
+    let scripted: Bool
+    @StateObject private var pill = HUDModel()
+    @State private var scriptPhase = DictationDemoPhase.waiting
+    @State private var since = Date()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+
+    private static let sample = "Thursday works. Let’s meet at 10:30, the usual place."
+
+    private var liveText: String? {
+        guard let last = store.lastDictation, last.at >= since else { return nil }
+        return last.text
+    }
+
+    private var phase: DictationDemoPhase {
+        if let pinned = store.pinnedDemoPhase { return pinned }
+        if scripted { return reduceMotion ? .landed : scriptPhase }
+        if store.isRecordingDictation { return .listening }
+        if store.isTranscribing { return .transcribing }
+        return liveText == nil ? .waiting : .landed
+    }
+
+    private var text: String? {
+        guard phase == .landed else { return nil }
+        return scripted ? Self.sample : liveText ?? Self.sample
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            MiniWindow(lifted: false) {
+                MiniTitleBar(title: "Notes")
+            } content: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Trip prep")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.8))
+                    ForEach(["1. Renew the passport", "2. Book the airport cab", "3. Water the plants"], id: \.self) {
+                        Text($0).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            }
+            .frame(width: 240)
+            .offset(x: 66)
+            .opacity(0.9)
+
+            MiniWindow {
+                MiniTitleBar(title: "Messages")
+            } content: {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) {
+                        Text("To:").foregroundStyle(.tertiary)
+                        Text("Sam")
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Surface.wash(scheme), in: Capsule())
+                    }
+                    .font(.system(size: 11))
+                    .padding(.horizontal, 12)
+                    .frame(height: 28)
+
+                    Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+
+                    field
+                        .font(.system(size: 12))
+                        .lineSpacing(3)
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .topLeading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                }
+            }
+            .frame(width: 252)
+            .offset(x: 16, y: 88)
+        }
+        .frame(width: 288, height: 204, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 40)
+        .overlay(alignment: .bottom) {
+            // The real pill, exactly as it appears at the bottom of the screen.
+            HUDView(model: pill)
+                .frame(height: 64)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .onChange(of: phase, initial: true) { _, phase in
+            switch phase {
+            case .listening: pill.content = .listening(handsFree: false)
+            case .transcribing: pill.content = .transcribing
+            case .waiting, .landed: pill.content = nil
+            }
+        }
+        .onChange(of: scripted, initial: true) { _, scripted in
+            since = Date()
+            if scripted || store.pinnedDemoPhase != nil {
+                pill.levelProvider = Self.sampleLevel
+            } else {
+                pill.levelProvider = { [weak store] in store?.levelProvider?() ?? 0 }
+            }
+        }
+        .task(id: scripted) {
+            guard scripted, !reduceMotion, store.pinnedDemoPhase == nil else { return }
+            let script: [(DictationDemoPhase, Double)] = [
+                (.waiting, 1.1), (.listening, 2.5), (.transcribing, 0.3), (.landed, 3.8),
+            ]
+            while !Task.isCancelled {
+                for (phase, seconds) in script {
+                    scriptPhase = phase
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    if Task.isCancelled { return }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var field: some View {
+        if let text {
+            CaretText(text: text, metrics: .body, style: Color.primary.opacity(0.92))
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .transition(.opacity.animation(.easeOut(duration: 0.16)))
+        } else {
+            HStack(spacing: 4) {
+                CaretMark()
+                if !scripted && phase == .waiting {
+                    Text("Hold \(store.hotkeyDisplay) and say something").foregroundStyle(.tertiary)
+                }
+            }
+        }
+    }
+
+    /// Syllable-like bursts, so the canned take moves the pill the way a voice does.
+    private static let sampleLevel: () -> Float = {
+        let time = Date().timeIntervalSinceReferenceDate
+        let speech = abs(sin(time * 5.3)) * (0.55 + 0.45 * sin(time * 1.7 + 1))
+        return Float(0.08 + 0.6 * speech)
+    }
+}
+
+/// Home once there is history: the day's numbers behind, the latest dictations in front.
+private struct RecentStage: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        GeometryReader { geometry in
+            // As many rows as the pane has room for, so a taller window shows more.
+            let rows = min(6, max(1, Int((geometry.size.height - 150) / 55)))
+            ZStack(alignment: .topLeading) {
+                MiniWindow(lifted: false) {
+                    MiniTitleBar(title: store.stats.title)
+                } content: {
+                    HStack(alignment: .top, spacing: 0) {
+                        stat("\(store.stats.dictations)", store.stats.dictations == 1 ? "dictation" : "dictations")
+                        stat("\(store.stats.words)", store.stats.words == 1 ? "word" : "words")
+                        if let ms = store.stats.averageMs { stat("\(ms)", "ms each") }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 9)
+                    .padding(.bottom, 24)
+                }
+                .frame(width: 240)
+                .offset(x: 66)
+                .opacity(0.9)
+
+                MiniWindow {
+                    RecentHeader(store: store)
+                } content: {
+                    VStack(spacing: 0) {
+                        ForEach(store.historyDays.flatMap(\.items).prefix(rows)) { item in
+                            RecentRow(item: item) { store.onCopyText?(item.entry.text) }
+                        }
+                        Rectangle().fill(Surface.faintHairline(scheme)).frame(height: 0.5)
+                            .padding(.top, 3)
+                        Button {
+                            store.selectedTab = .history
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("All Dictations")
+                                Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 20)
+                        }
+                        .buttonStyle(QuietButtonStyle())
+                        .padding(3)
+                    }
+                }
+                .frame(width: 256)
+                .offset(x: 16, y: 74)
+            }
+            .padding(.top, 16)
+        }
+    }
+
+    private func stat(_ value: String, _ label: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(value)
+                .font(.system(size: 17, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(.primary.opacity(0.9))
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+        .frame(width: 70, alignment: .leading)
+    }
+}
+
+/// What Yap is doing right now, with the bars that flow into its caret.
+private struct RecentHeader: View {
+    @ObservedObject var store: AppStore
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Text(store.isRecordingDictation ? "Listening" : store.isTranscribing ? "Transcribing" : "Recent")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+            LevelBars(active: store.isRecordingDictation, busy: store.isTranscribing, levelProvider: store.levelProvider)
+                .frame(width: 29, height: 11)
+        }
+        .padding(.horizontal, 2)
+    }
+}
+
+/// The HUD's bars at a smaller size: your voice, brightening toward the orange caret.
+private struct LevelBars: View {
+    let active: Bool
+    let busy: Bool
+    let levelProvider: (() -> Float)?
+
+    var body: some View {
+        TimelineView(.animation(paused: !active && !busy)) { timeline in
+            Canvas { context, size in
+                draw(in: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func draw(in context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
+        let level: CGFloat = pow(CGFloat(levelProvider?() ?? 0), 0.65)
+        let resting: [CGFloat] = [0.3, 0.6, 0.9, 0.5, 0.35]
+        let width: CGFloat = 2
+        let gap: CGFloat = 2
+        var x: CGFloat = 0
+        for (index, rest) in resting.enumerated() {
+            let position: CGFloat = CGFloat(index) / CGFloat(resting.count - 1)
+            let speed: Double = 7.5 + Double(index % 3) * 1.9
+            let wobble: CGFloat = 0.62 + 0.38 * CGFloat(sin(time * speed + Double(index) * 1.7))
+            let envelope: CGFloat = 0.55 + 0.45 * sin(CGFloat.pi * position)
+            var fraction: CGFloat = rest
+            var opacity: CGFloat = 0.2 + 0.25 * position
+            if active {
+                fraction = min(1, max(level, 0.12) * envelope * wobble * 1.5)
+                opacity = 0.35 + 0.6 * position
+            }
+            if busy {
+                fraction = 0
+                opacity = 0.2 + 0.8 * CGFloat(max(0, sin(time * 8 - Double(index) * 0.8)))
+            }
+            let height: CGFloat = width + (size.height - width) * fraction
+            let rect = CGRect(x: x, y: (size.height - height) / 2, width: width, height: height)
+            context.fill(Capsule().path(in: rect), with: .color(.primary.opacity(opacity)))
+            x += width + gap
+        }
+        let caret = CGRect(x: x + 2, y: 0, width: width, height: size.height)
+        context.fill(Capsule().path(in: caret), with: .color(Palette.accent))
+    }
+}
+
+private struct RecentRow: View {
+    let item: HistoryItem
+    let onCopy: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            onCopy()
+            copied = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+        } label: {
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(item.entry.text)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.primary.opacity(0.92))
+                    .lineLimit(2)
+                    .lineSpacing(1.5)
+                    .multilineTextAlignment(.leading)
+                HStack(spacing: 4) {
+                    if copied {
+                        Text("Copied").foregroundStyle(Palette.accent)
+                    } else if hovering {
+                        Text("Click to copy")
+                    } else {
+                        Text(item.stamp)
+                        if let ms = item.entry.transcribeMs { Text("· \(Int(ms)) ms") }
+                    }
+                }
+                .font(.system(size: 9.5))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Surface.wash(scheme))
+                    .opacity(hovering ? 1 : 0)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 3)
+        .padding(.top, 3)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .accessibilityHint("Copies this dictation")
+    }
+}
+
+/// What macOS has to allow before Yap can work.
+private struct PermissionsStage: View {
+    @ObservedObject var store: AppStore
+    /// Whether the next step gets the orange button. Home leaves that to its headline.
+    var leads = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            PermissionCard(
+                symbol: "accessibility",
+                title: "Accessibility",
+                detail: store.state.accessibility ? "Allowed" : "Hotkey and pasting",
+                done: store.state.accessibility
+            ) {
+                Button("Allow…") {
+                    store.onRequestAccessibility?()
+                    store.onOpenSystemSettings?("Privacy_Accessibility")
+                }
+                .buttonStyle(MatteButtonStyle(prominent: leads))
+            }
+
+            PermissionCard(
+                symbol: "mic.fill",
+                title: "Microphone",
+                detail: store.state.microphone == "granted" ? "Allowed" : "Only while you talk",
+                done: store.state.microphone == "granted"
+            ) {
+                // Accessibility comes first, so only one button asks for attention at a time.
+                Button(store.state.microphone == "not requested" ? "Allow" : "Open…") {
+                    if store.state.microphone == "not requested" {
+                        store.onRequestMicrophone?()
+                    } else {
+                        store.onOpenSystemSettings?("Privacy_Microphone")
+                    }
+                }
+                .buttonStyle(MatteButtonStyle(prominent: leads && store.state.accessibility))
+            }
+
+            if store.usesFnKey {
+                PermissionCard(
+                    symbol: "globe",
+                    title: "The fn key",
+                    detail: store.fnKeyFree ? "Free for Yap" : "Set it to Do Nothing",
+                    done: store.fnKeyFree
+                ) {
+                    Button("Open…") { store.onOpenKeyboardSettings?() }
+                        .buttonStyle(MatteButtonStyle())
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 5) {
+                Image(systemName: "lock.fill").font(.system(size: 9))
+                Text("Your audio never leaves this Mac.")
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(.tertiary)
+            .frame(maxWidth: .infinity)
+        }
+        .padding(12)
+    }
+}
+
+private struct PermissionCard<Trailing: View>: View {
+    let symbol: String
+    let title: String
+    let detail: String
+    let done: Bool
+    @ViewBuilder var trailing: Trailing
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(done ? Color.green.opacity(0.16) : Surface.wash(scheme))
+                Image(systemName: done ? "checkmark" : symbol)
+                    .font(.system(size: done ? 11.5 : 13, weight: done ? .bold : .medium))
+                    .foregroundStyle(done ? Color.green : Color.primary.opacity(0.8))
+            }
+            .frame(width: 28, height: 28)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(title).font(.system(size: 12.5, weight: .medium))
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.9)
+            }
+
+            Spacer(minLength: 4)
+
+            if !done { trailing }
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 9)
+        .frame(height: 50)
+        .background(shape.fill(Surface.card(scheme)))
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .shadow(color: .black.opacity(scheme == .dark ? 0.24 : 0.06), radius: 6, y: 2)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+// MARK: - History
+
+private struct HistoryView: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+    @State private var query = ""
+    @State private var confirmClear = false
+    @FocusState private var searchFocused: Bool
+
+    private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var matchingDays: [HistoryDay] {
+        let query = trimmedQuery
+        guard !query.isEmpty else { return store.historyDays }
+        return store.historyDays.compactMap { day in
+            let items = day.items.filter {
+                $0.entry.text.localizedCaseInsensitiveContains(query)
+                    || $0.entry.raw?.localizedCaseInsensitiveContains(query) == true
+            }
+            return items.isEmpty ? nil : HistoryDay(title: day.title, items: items)
+        }
+    }
+
+    var body: some View {
+        let days = matchingDays
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                searchField
+                Button("Clear…") { confirmClear = true }
+                    .buttonStyle(MatteButtonStyle())
+                    .disabled(store.historyEntries.isEmpty)
+                    .help("Delete every saved dictation")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            if days.isEmpty {
+                emptyState
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(days) { day in
+                            Text(day.title)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 10)
+                                .padding(.top, day.id == days.first?.id ? 2 : 14)
+                                .padding(.bottom, 4)
+                            ForEach(day.items) { item in
+                                HistoryRow(item: item) { store.onCopyText?($0) }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 12)
+                }
+            }
+        }
+        .background {
+            // ⌘F, without a visible button.
+            Button("Search") { searchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+        .alert("Clear your dictation history?", isPresented: $confirmClear) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear History", role: .destructive) { store.clearHistory() }
+        } message: {
+            Text("Every saved dictation is deleted from this Mac. This can’t be undone.")
+        }
+    }
+
+    private var searchField: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        return HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.secondary)
+            TextField("Search dictations", text: $query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5))
+                .focused($searchFocused)
+                .onExitCommand {
+                    query = ""
+                    searchFocused = false
+                }
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            } else if !store.historyEntries.isEmpty {
+                Text("\(store.historyEntries.count)")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 26)
+        .background(shape.fill(scheme == .dark ? Color.black.opacity(0.2) : Color.white.opacity(0.7)))
+        .overlay(
+            shape.strokeBorder(
+                searchFocused ? Palette.accent.opacity(0.7) : Surface.hairline(scheme),
+                lineWidth: searchFocused ? 1 : 0.5)
+        )
+        .animation(.easeOut(duration: 0.12), value: searchFocused)
+    }
+
+    private var emptyState: some View {
+        let filtering = !store.historyEntries.isEmpty
+        return VStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Text(filtering ? "No matches" : "Nothing here yet")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.85))
+                if !filtering { CaretMark(metrics: CaretMetrics(width: 2, height: 17, drop: 0, gap: 0)) }
+            }
+            Text(
+                filtering
+                    ? "Nothing you’ve dictated matches “\(trimmedQuery)”."
+                    : store.config.history
+                        ? "Hold \(store.hotkeyDisplay) and speak. What you say is kept here, on this Mac."
+                        : "Keeping a history is turned off in Settings."
+            )
+            .font(.system(size: 12.5))
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 300)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 30)
+    }
+}
+
+private struct HistoryRow: View {
+    let item: HistoryItem
+    let onCopy: (String) -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+    @State private var copied = false
+
+    private var detail: String {
+        var parts = [item.entry.delivery.split(separator: "+").map { $0.capitalized }.joined(separator: " and ")]
+        if let ms = item.entry.transcribeMs { parts.append("\(Int(ms)) ms") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(item.time)
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+                .frame(width: 56, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.entry.text)
+                    .font(.system(size: 13))
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let raw = item.entry.raw, raw != item.entry.text {
+                    Text("Heard “\(raw)”")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Text(detail)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+            }
+
+            Button {
+                copy(item.entry.text)
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(copied ? Palette.accent : Color.secondary)
+                    .frame(width: 22, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(hovering || copied ? 1 : 0)
+            .help("Copy")
+            .accessibilityLabel("Copy")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Surface.wash(scheme))
+                .opacity(hovering ? 1 : 0)
+        )
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .contextMenu {
+            Button("Copy") { copy(item.entry.text) }
+            if let raw = item.entry.raw, raw != item.entry.text {
+                Button("Copy What Was Heard") { copy(raw) }
+            }
+        }
+    }
+
+    private func copy(_ text: String) {
+        onCopy(text)
+        copied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+    }
+}
+
+// MARK: - Settings
+
+private struct SettingsView: View {
+    @ObservedObject var store: AppStore
+    @State private var newWord = ""
+    @State private var newPhrase = ""
+    @State private var newReplacement = ""
+
+    private let presets: [(label: String, spec: String)] = [
+        ("fn", "fn"),
+        ("Right ⌥", "right_option"),
+        ("Left ⌥", "left_option"),
+        ("Right ⌘", "right_command"),
+        ("⌃⌥Space", "ctrl+opt+space"),
+        ("F18", "f18"),
+    ]
+
+    var body: some View {
+        Form {
+            hotkeySection
+            modelSection
+            textSection
+            feedbackSection
+            autoSendSection
+            vocabularySection
+            replacementsSection
+            appSection
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .frame(maxWidth: 640)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var hotkeySection: some View {
+        Section {
+            LabeledContent("Dictation key") {
+                HotkeyRecorder(
+                    currentDisplay: store.hotkeyDisplay,
+                    onSuspend: { store.onSuspendHotkey?($0) },
+                    onRecorded: { spec in store.updateConfig { $0.hotkey = spec } }
+                )
+            }
+
+            LabeledContent("Presets") {
+                HStack(spacing: 5) {
+                    ForEach(presets, id: \.spec) { preset in
+                        Button(preset.label) {
+                            store.updateConfig { $0.hotkey = preset.spec }
+                        }
+                        .buttonStyle(ChipButtonStyle(selected: store.config.hotkey == preset.spec))
+                    }
+                }
+            }
+
+            Picker("Trigger", selection: Binding(
+                get: { store.config.mode },
+                set: { mode in store.updateConfig { $0.mode = mode } }
+            )) {
+                ForEach(Config.Mode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+        } header: {
+            Text("Hotkey")
+        } footer: {
+            if let error = store.hotkeyError {
+                footnote(error, color: .red)
+            } else if store.fnKeyConflict {
+                footnote("macOS is also using the fn key. Set “Press 🌐 key to” to Do Nothing in Keyboard settings.")
+            } else if store.config.mode == .hold && store.hotkeyIsModifierOnly {
+                footnote("Tap Space while holding to keep talking hands-free. Esc cancels a take.")
+            }
+        }
+    }
+
+    private var modelSection: some View {
+        Section {
+            let _ = store.modelCacheStamp
+            ForEach(ModelID.allCases, id: \.self) { model in
+                ModelRow(
+                    model: model,
+                    selected: store.config.model == model.rawValue,
+                    ready: store.state.modelReady,
+                    failed: store.state.error != nil && !store.state.modelReady,
+                    phase: store.state.phase
+                ) {
+                    store.onSelectModel?(model)
+                }
+            }
+        } header: {
+            Text("Speech Model")
+        } footer: {
+            footnote("Models run entirely on this Mac. Switching takes effect straight away.")
+        }
+    }
+
+    private var textSection: some View {
+        Section("Text") {
+            Picker(selection: Binding(
+                get: { store.config.paste },
+                set: { paste in store.updateConfig { $0.paste = paste } }
+            )) {
+                Text("Automatically").tag(Config.Paste.auto)
+                Text("Always Paste").tag(Config.Paste.always)
+                Text("Clipboard Only").tag(Config.Paste.clipboard)
+            } label: {
+                Text("Deliver text")
+                Text(deliveryNote)
+            }
+
+            Toggle(isOn: binding(\.format)) {
+                Text("Tidy up what I say")
+                Text("Drops filler words, follows “new line” and “scratch that”, and numbers spoken lists.")
+            }
+            Toggle(isOn: binding(\.screenContext)) {
+                Text("Use what’s on screen")
+                Text("Reads the names and terms in front of you, so they come out spelled right.")
+            }
+            Toggle(isOn: binding(\.learnFromEdits)) {
+                Text("Learn from my corrections")
+                Text("Notices quick fixes you make after pasting and adds them to your vocabulary & replacements.")
+            }
+            Toggle("Add a space after each dictation", isOn: binding(\.trailingSpace))
+            Toggle("Put my clipboard back after pasting", isOn: binding(\.restoreClipboard))
+        }
+    }
+
+    private var deliveryNote: String {
+        switch store.config.paste {
+        case .auto: return "Pastes into text fields, and copies when nothing is being edited."
+        case .always: return "Presses ⌘V wherever you are."
+        case .clipboard: return "Copies, and leaves the pasting to you."
+        }
+    }
+
+    private var feedbackSection: some View {
+        Section("Feedback") {
+            Toggle("Show the pill while dictating", isOn: binding(\.hud))
+            Toggle("Play sounds", isOn: binding(\.sounds))
+            Toggle(isOn: binding(\.history)) {
+                Text("Keep a history")
+                Text("Saved on this Mac only.")
+            }
+        }
+    }
+
+    private var autoSendSection: some View {
+        Section {
+            Toggle("In every app", isOn: Binding(
+                get: { store.config.sendApps.contains("*") },
+                set: { enabled in
+                    store.updateConfig { config in
+                        config.sendApps.removeAll { $0 == "*" }
+                        if enabled { config.sendApps.append("*") }
+                    }
+                }
+            ))
+
+            ForEach(store.config.sendApps.filter { $0 != "*" }, id: \.self) { bundleID in
+                HStack(spacing: 8) {
+                    AppIconView(bundleID: bundleID)
+                    Text(appDisplayName(for: bundleID))
+                    Spacer()
+                    RemoveButton(label: "Remove \(appDisplayName(for: bundleID))") {
+                        store.updateConfig { $0.sendApps.removeAll { $0 == bundleID } }
+                    }
+                }
+            }
+
+            Button("Add an App…") { pickAutoSendApp() }
+        } header: {
+            Text("Auto-Send")
+        } footer: {
+            footnote("Presses Return after pasting, so what you say in a chat is sent.")
+        }
+    }
+
+    private var vocabularySection: some View {
+        Section {
+            HStack(spacing: 8) {
+                TextField("Word", text: $newWord, prompt: Text("A name or term, like Supabase"))
+                    .labelsHidden()
+                    .onSubmit { addWord() }
+                Button("Add") { addWord() }
+                    .disabled(newWord.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            if !store.config.vocabulary.isEmpty {
+                FlowLayout(spacing: 5) {
+                    ForEach(store.config.vocabulary, id: \.self) { word in
+                        WordChip(word: word) {
+                            store.updateConfig { $0.vocabulary.removeAll { $0 == word } }
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text("Vocabulary")
+        } footer: {
+            footnote("Words Yap should always listen for, on top of what it reads on screen.")
+        }
+    }
+
+    private var replacementsSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                TextField("Heard", text: $newPhrase, prompt: Text("When Yap hears"))
+                    .labelsHidden()
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                TextField("Replacement", text: $newReplacement, prompt: Text("Write this instead"))
+                    .labelsHidden()
+                    .onSubmit { addReplacement() }
+                Button("Add") { addReplacement() }
+                    .disabled(
+                        newPhrase.trimmingCharacters(in: .whitespaces).isEmpty
+                            || newReplacement.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            ForEach(store.config.replacements.sorted { $0.key.lowercased() < $1.key.lowercased() }, id: \.key) {
+                phrase, replacement in
+                HStack(spacing: 8) {
+                    Text(phrase).foregroundStyle(.secondary)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                    Text(replacement)
+                    Spacer()
+                    RemoveButton(label: "Remove \(phrase)") {
+                        store.updateConfig { $0.replacements.removeValue(forKey: phrase) }
+                    }
+                }
+            }
+        } header: {
+            Text("Replacements")
+        }
+    }
+
+    private var appSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { store.loginItemEnabled },
+                set: { store.setLoginItem($0) }
+            )) {
+                Text("Start Yap at login")
+                if let note = store.loginItemNote {
+                    Text(note).foregroundStyle(.red)
+                }
+            }
+
+            LabeledContent("Files") {
+                HStack(spacing: 6) {
+                    Button("Config") {
+                        if !FileManager.default.fileExists(atPath: Paths.config.path) {
+                            store.config.save()
+                        }
+                        NSWorkspace.shared.open(Paths.config)
+                    }
+                    Button("Log") {
+                        if FileManager.default.fileExists(atPath: Paths.log.path) {
+                            NSWorkspace.shared.open(Paths.log)
+                        }
+                    }
+                    Button("Data Folder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([Paths.support])
+                    }
+                }
+                .controlSize(.small)
+            }
+
+            LabeledContent("Yap \(appVersion)") {
+                Button("Show the Walkthrough") { store.reopenOnboarding() }
+                    .controlSize(.small)
+            }
+        } header: {
+            Text("App")
+        }
+    }
+
+    private func footnote(_ text: String, color: Color = .secondary) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(color)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+    }
+
+    private func binding(_ keyPath: WritableKeyPath<Config, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { store.config[keyPath: keyPath] },
+            set: { value in store.updateConfig { $0[keyPath: keyPath] = value } }
+        )
+    }
+
+    private func pickAutoSendApp() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose an App for Auto-Send"
+        panel.prompt = "Add"
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK,
+              let url = panel.url,
+              let bundleID = Bundle(url: url)?.bundleIdentifier
+        else { return }
+        store.updateConfig { config in
+            if !config.sendApps.contains(bundleID) { config.sendApps.append(bundleID) }
+        }
+    }
+
+    private func appDisplayName(for bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return bundleID }
+        return FileManager.default.displayName(atPath: url.path)
+    }
+
+    private func addWord() {
+        let trimmed = newWord.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.updateConfig { config in
+            if !config.vocabulary.contains(trimmed) { config.vocabulary.append(trimmed) }
+        }
+        newWord = ""
+    }
+
+    private func addReplacement() {
+        let phrase = newPhrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replacement = newReplacement.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !phrase.isEmpty, !replacement.isEmpty else { return }
+        store.updateConfig { $0.replacements[phrase] = replacement }
+        newPhrase = ""
+        newReplacement = ""
+    }
+}
+
+private struct ModelRow: View {
+    let model: ModelID
+    let selected: Bool
+    let ready: Bool
+    let failed: Bool
+    let phase: String
+    let onSelect: () -> Void
+
+    var body: some View {
+        let cached = model.isCached
+        HStack(spacing: 10) {
+            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                .font(.system(size: 14))
+                .foregroundStyle(selected ? AnyShapeStyle(Palette.accent) : AnyShapeStyle(.tertiary))
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.displayName)
+                Text(model.summary + (cached ? "" : " · \(model.downloadSize)"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            if selected {
+                if failed {
+                    Button("Try Again", action: onSelect).controlSize(.small)
+                } else if !ready {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text(phase.prefix(1).uppercased() + phase.dropFirst())
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            } else {
+                Button(cached ? "Use" : "Download", action: onSelect).controlSize(.small)
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct RemoveButton: View {
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "minus.circle.fill")
+                .foregroundStyle(.tertiary)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Remove")
+        .accessibilityLabel(label)
+    }
+}
+
+private struct WordChip: View {
+    let word: String
+    let onRemove: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(word).font(.system(size: 12))
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 7.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14, height: 14)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Remove \(word)")
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 3)
+        .frame(height: 22)
+        .background(Surface.wash(scheme), in: Capsule())
+        .overlay(Capsule().strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5))
+    }
+}
+
+/// Lays chips out left to right, wrapping onto new lines.
+private struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(subviews, width: proposal.width ?? .infinity)
+        return CGSize(width: proposal.width ?? rows.width, height: rows.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = arrange(subviews, width: bounds.width)
+        for (subview, origin) in zip(subviews, rows.origins) {
+            subview.place(
+                at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y), proposal: .unspecified)
+        }
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> (origins: [CGPoint], width: CGFloat, height: CGFloat) {
+        var origins: [CGPoint] = []
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var widest: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            origins.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+            widest = max(widest, x - spacing)
+        }
+        return (origins, widest, y + rowHeight)
+    }
+}
+
+private struct AppIconView: View {
+    let bundleID: String
+
+    var body: some View {
+        let image: NSImage = {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                return NSWorkspace.shared.icon(forFile: url.path)
+            }
+            return NSImage(systemSymbolName: "app", accessibilityDescription: nil) ?? NSImage()
+        }()
+        Image(nsImage: image)
+            .resizable()
+            .frame(width: 18, height: 18)
+            .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Hotkey recorder
+
+/// Shows the hotkey as a key; click Change and press the key or shortcut you want instead.
+private struct HotkeyRecorder: View {
+    let currentDisplay: String
+    let onSuspend: (Bool) -> Void
+    let onRecorded: (String) -> Void
+
+    @State private var isRecording = false
+    @State private var monitor: Any?
+    @State private var pendingModifier: String?
+    @Environment(\.controlActiveState) private var activeState
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isRecording {
+                Text("Press a key or shortcut")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Palette.accent)
+                Button("Cancel") { stopRecording() }
+                    .controlSize(.small)
+            } else {
+                Keycap(label: currentDisplay)
+                Button("Change…") { startRecording() }
+                    .controlSize(.small)
+            }
+        }
+        .onDisappear { stopRecording() }
+        // Leaving the window mid-recording must never leave the hotkey switched off.
+        .onChange(of: activeState) { _, state in
+            if state != .key { stopRecording() }
+        }
+    }
+
+    private func startRecording() {
+        guard !isRecording else { return }
+        isRecording = true
+        pendingModifier = nil
+        onSuspend(true)
+
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
+            if event.type == .keyDown {
+                if event.keyCode == 53 && event.modifierFlags.intersection([.control, .option, .command, .shift]).isEmpty {
+                    stopRecording()
+                    return nil
+                }
+                guard let keyToken = HotkeySpec.keyToken(for: event.keyCode) else { return nil }
+                var parts: [String] = []
+                let flags = event.modifierFlags
+                if flags.contains(.control) { parts.append("ctrl") }
+                if flags.contains(.option) { parts.append("opt") }
+                if flags.contains(.command) { parts.append("cmd") }
+                if flags.contains(.shift) { parts.append("shift") }
+                parts.append(keyToken)
+                stopRecording()
+                onRecorded(parts.joined(separator: "+"))
+                return nil
+            }
+
+            if event.type == .flagsChanged {
+                let flags = event.modifierFlags.intersection([.control, .option, .command, .shift, .function])
+                if !flags.isEmpty {
+                    if let token = HotkeySpec.modifierToken(for: event.keyCode) {
+                        pendingModifier = token
+                    }
+                } else if let token = pendingModifier {
+                    stopRecording()
+                    onRecorded(token)
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func stopRecording() {
+        guard isRecording else { return }
+        isRecording = false
+        pendingModifier = nil
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        onSuspend(false)
+    }
+}

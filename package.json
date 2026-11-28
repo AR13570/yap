@@ -39,6 +39,8 @@
   ],
   "scripts": {
     "build:app": "node scripts/build-native.mjs",
+    "build:dmg": "node scripts/build-dmg.mjs",
+    "install:app": "node scripts/build-native.mjs --install",
     "test": "cd native && swift test"
   },
   "os": [

@@ -17,8 +17,8 @@ final class FormatterTests: XCTestCase {
     }
 
     func testRemovesFillers() {
-        assertFormats("Um, so I think we should, uh, ship it tomorrow, you know, after the review.",
-                      "So I think we should ship it tomorrow, you know, after the review.")
+        assertFormats("Um, I think we should, uh, ship it tomorrow, you know, after the review.",
+                      "I think we should ship it tomorrow, you know, after the review.")
         assertFormats("Great. Uhm, let's go.", "Great. Let's go.")
         assertFormats("Hmm, not sure.", "Not sure.")
         // Words that merely contain a filler survive.
@@ -29,6 +29,101 @@ final class FormatterTests: XCTestCase {
         assertFormats("The the build is failing because I I forgot to commit the the lock file",
                       "The build is failing because I forgot to commit the lock file")
         assertFormats("I think that that is fine and we had had enough.", "I think that that is fine and we had had enough.")
+    }
+
+    // The cases below follow disfluencies in real dictations, with the subject matter changed.
+
+    func testDropsFillerLike() {
+        assertFormats("It should like be able to do this on its own.", "It should be able to do this on its own.")
+        assertFormats("We can set up like a schedule that runs for like an hour.",
+                      "We can set up a schedule that runs for an hour.")
+        assertFormats("Or, like, have it as an option first.", "Or, have it as an option first.")
+        assertFormats("Yes should be enough, or even if, like, like I had said.", "Yes should be enough, or even if, I had said.")
+        assertFormats("It sends you messages. Like it just does not wake up.", "It sends you messages. It just does not wake up.")
+        assertFormats("Send it and get a like a response there.", "Send it and get a response there.")
+        assertFormats("Stop once it hits like $20.", "Stop once it hits $20.")
+    }
+
+    func testKeepsLikeThatMeansSomething() {
+        for text in [
+            "All this music feels like elevator music.",
+            "I don't like how the arrow looks here.",
+            "I would like to see something like this.",
+            "Tell me about normal platforms like Netflix or Amazon.",
+            "What does it look like?",
+            "Looks nothing like the design system.",
+            "It should not restrict the approval like this.",
+            "They really like it and we like to ship early.",
+        ] {
+            assertFormats(text, text)
+        }
+    }
+
+    func testDropsCutOffWords() {
+        assertFormats("I think th if you give it the context, it can build the app.",
+                      "I think if you give it the context, it can build the app.")
+        assertFormats("Make a call to t test the alerts.", "Make a call to test the alerts.")
+        // Short words, letters and units that were meant.
+        for text in ["Go with plan b for the x axis.", "It is 5 km away, so use v 2 of the API.", "Is it ok to go up?"] {
+            assertFormats(text, text)
+        }
+    }
+
+    func testKeepsTheSecondAttempt() {
+        assertFormats("If you need to store something you should you should still store it.",
+                      "If you need to store something you should still store it.")
+        assertFormats("The web UI the web UI version shows a dialog.", "The web UI version shows a dialog.")
+        // The cut-off word goes first, which brings the two attempts together.
+        assertFormats("They can ask to enable it for the ta enable it for the workspace.",
+                      "They can ask to enable it for the workspace.")
+        assertFormats("A way where the a creator can start a chat.", "A way where a creator can start a chat.")
+        assertFormats("Otherwise you're you just don't wake up.", "Otherwise you just don't wake up.")
+        assertFormats("Otherwise your you just don't wake up.", "Otherwise you just don't wake up.")
+        assertFormats("It's it keeps capping the time.", "It keeps capping the time.")
+        assertFormats("Start with the context that this was this is a shared thing.",
+                      "Start with the context that this is a shared thing.")
+    }
+
+    func testRepeatsSaidOnPurposeStay() {
+        for text in [
+            "Delete this one and create it in the other one or create it in the other one first.",
+            "It goes on and on and on.",
+            "Maybe I'm missing an account or something or something just got logged out.",
+            "That's that.",
+            "I think it's it.",
+        ] {
+            assertFormats(text, text)
+        }
+    }
+
+    func testDropsWordsThatHoldTheFloor() {
+        assertFormats("It should know that okay, the user is not replying.", "It should know that the user is not replying.")
+        assertFormats("Warn me that okay there's a reset coming.", "Warn me that there's a reset coming.")
+        assertFormats("Is everything moved? Once it is, I mean.", "Is everything moved? Once it is.")
+        assertFormats("Move it to a shared place basically.", "Move it to a shared place.")
+        assertFormats("The fix is in. So, when the user asks, enable it.", "The fix is in. When the user asks, enable it.")
+        assertFormats("So check if this is intended.", "Check if this is intended.")
+        assertFormats("It resets weekly. So, what do you think we should do?", "It resets weekly. What do you think we should do?")
+        assertFormats("This is gonna go down if the card fails.", "This is going to go down if the card fails.")
+        for text in [
+            "Is that okay with you?",
+            "I hope that okay is enough.",
+            "It basically works, and I mean that.",
+            "So that it works, restart it.",
+            "So far so good.",
+            "So what?",
+            "This is so much better. So is the other one.",
+        ] {
+            assertFormats(text, text)
+        }
+    }
+
+    func testMeasurementsBecomeDigits() {
+        assertFormats("This should not take thirty-five minutes.", "This should not take 35 minutes.")
+        assertFormats("It needs more than sixty four MB of memory.", "It needs more than 64 MB of memory.")
+        assertFormats("Check every fifteen or thirty minutes.", "Check every fifteen or 30 minutes.")
+        assertFormats("Once it hits twenty dollars, stop.", "Once it hits $20, stop.")
+        assertFormats("I am a hundred percent sure.", "I am 100% sure.")
     }
 
     func testScratchThat() {

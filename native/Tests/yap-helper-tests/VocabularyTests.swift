@@ -124,6 +124,85 @@ final class VocabularyTests: XCTestCase {
         XCTAssertEqual(Vocabulary.soundAlike("Yeah, plugs.", phrases: Vocabulary.phraseIndex(from: ["nothing here"])), "Yeah, plugs.")
     }
 
+    // MARK: - Unrelated text on screen
+
+    /// Code on screen while the user dictates something else: none of it was said.
+    private static let codeOnScreen = [
+        "YAP_CODESIGN_IDENTITY=\"Apple Development\" npm run build:app",
+        "IDENTITY ENABLED NSWindow Exit README MAX_RETRIES iMessage Vercel",
+    ]
+
+    func testEverydayWordsSurviveCodeOnScreen() {
+        let screen = ScreenVocabulary(texts: Self.codeOnScreen, always: [])
+        // Each of these was once rewritten: "IDENTITY know.", "Yes, ENABLED", "IDENTITY have Exit this email."
+        for said in [
+            "I don't know.",
+            "Yes, enable the",
+            "I don't have access to this email.",
+            "Because I don't see the new models in the list.",
+            "It also feels like it's very slow-paced.",
+            "Okay, make it send the message to them and back.",
+            "I can send a message to it and get a response.",
+        ] {
+            XCTAssertEqual(Dictation.text(from: said, format: false, screen: screen), said)
+            XCTAssertEqual(Vocabulary.nearMisses(in: said, terms: screen.terms), [], said)
+        }
+    }
+
+    func testContractionsAreEverydayWords() {
+        for word in ["don't", "Don’t", "it's", "we'll", "can't", "won't", "they're", "I've", "she'd", "I'm"] {
+            XCTAssertTrue(Vocabulary.isEveryday(word), word)
+        }
+        // A name does not become ordinary by owning something.
+        XCTAssertFalse(Vocabulary.isEveryday("Xiaomei's"))
+        XCTAssertFalse(Vocabulary.isEveryday("shadcn't"))
+    }
+
+    func testSoundAloneIsNotEnough() {
+        // The same consonants, but nothing like the same letters.
+        XCTAssertEqual(Vocabulary.soundKey("I") + Vocabulary.soundKey("don't"), Vocabulary.soundKey("identity"))
+        let screen = Vocabulary.phraseIndex(from: ["IDENTITY", "Exit", "ENABLED", "iMessage"])
+        XCTAssertEqual(Vocabulary.soundAlike("I don't know.", phrases: screen), "I don't know.")
+        XCTAssertEqual(Vocabulary.soundAlike("He has access to it.", phrases: screen), "He has access to it.")
+        XCTAssertEqual(Vocabulary.soundAlike("Send a message.", phrases: screen), "Send a message.")
+        // A made-up word does not take the ordinary words after it into a name.
+        let models = Vocabulary.phraseIndex(from: ["Claude Sonnet"])
+        XCTAssertEqual(Vocabulary.soundAlike("The clawd does not load.", phrases: models), "The clawd does not load.")
+    }
+
+    func testAnEverydayWordInsideATermIsNotAMishearing() {
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "message", with: "iMessage"))
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "thread", with: "Threads"))
+        XCTAssertEqual(Vocabulary.nearMisses(in: "send the message in the thread", terms: ["iMessage", "Threads"]), [])
+    }
+
+    func testMadeUpWordsNeedTheSameSoundAndStart() {
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "Lina", with: "Leena"))
+        XCTAssertTrue(Vocabulary.acceptsReplacement(of: "Versal", with: "Vercel"))
+        // The same consonants, but a different start or different letters.
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "Tanya", with: "Danna"))
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "Lina", with: "Mirra"))
+    }
+
+    func testHomophonesOfNamesAreCheckedAgainstTheAudio() {
+        // "cloud" is a real word, so only the audio can say whether Claude was meant.
+        XCTAssertEqual(Vocabulary.nearMisses(in: "Set up cloud for the team", terms: ["Claude"]), ["Claude"])
+        // Never without a name that sounds the same.
+        XCTAssertEqual(Vocabulary.nearMisses(in: "Set up the call for the team", terms: ["Claude"]), [])
+        XCTAssertFalse(Vocabulary.acceptsReplacement(of: "refactor", with: "React"))
+    }
+
+    func testSnapKeepsWordsHeardInCapitals() {
+        // A hostname on screen does not swallow an acronym and the word after it.
+        XCTAssertEqual(Vocabulary.snap("in the ACME server.", to: ["acmeserver"]), "in the ACME server.")
+        XCTAssertEqual(Vocabulary.snap("in the acme server.", to: ["acmeserver"]), "in the acmeserver.")
+    }
+
+    func testReplacementKeepsThePossessive() {
+        let applied = Vocabulary.apply([("Anushaa's", "Anusha")], to: "Check Anushaa's feedback first.")
+        XCTAssertEqual(applied.text, "Check Anusha's feedback first.")
+    }
+
     func testNearMissCheckIsFast() {
         let terms = (0..<100).map { "Term\($0)Name" }
         let transcript = String(repeating: "we should ship the new release to production tomorrow morning ", count: 10)

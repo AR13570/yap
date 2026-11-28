@@ -69,6 +69,7 @@ case "transcribe":
             plan = await transcriber.prepareVocabulary(terms.filter { !$0.contains(where: \.isNumber) })
             vocabularyMs = (Date().timeIntervalSince(started) * 10_000).rounded() / 10
         }
+        let screen = terms.isEmpty ? nil : ScreenVocabulary(texts: [], always: terms)
         var raw = ""
         var text = ""
         var fixes = 0
@@ -78,11 +79,7 @@ case "transcribe":
             let transcript = try await transcriber.transcribe(samples, plan: plan)
             raw = transcript.text
             fixes = transcript.fixes
-            text = format ? Formatter.format(raw) : raw
-            if !terms.isEmpty {
-                text = Vocabulary.snap(text, to: terms)
-                text = Vocabulary.soundAlike(text, phrases: Vocabulary.phraseIndex(from: terms))
-            }
+            text = Dictation.text(from: raw, format: format, screen: screen)
             timings.append((Date().timeIntervalSince(started) * 10_000).rounded() / 10)
         }
         printJSON([
@@ -97,6 +94,140 @@ case "transcribe":
             "vocabularyPrepareMs": vocabularyMs,
             "transcribeMs": timings,
         ])
+    }
+
+case "batch-eval":
+    // batch-eval [--model id] [--compute ane|gpu] [--raw] [--no-fdt] [--runs n]
+    // Runs many takes through the same steps as the app, loading the model once. Reads one JSON
+    // object per line from stdin and writes one per line to stdout:
+    //   {"id": "a", "wav": "/path/a.wav", "screen": ["text on screen"], "vocabulary": ["always"]}
+    // "screen" and "vocabulary" are optional. With "transcript" in place of "wav" only the text
+    // steps run, which is enough to try a formatting rule on transcripts saved earlier.
+    let rest = Array(arguments.dropFirst())
+    let model = resolveModel(rest)
+    let compute = value(of: "--compute", in: rest).flatMap(ComputeUnits.init(rawValue:)) ?? .ane
+    let format = !rest.contains("--raw")
+    let useFDT = !rest.contains("--no-fdt")
+    let runs = max(1, value(of: "--runs", in: rest).flatMap { Int($0) } ?? 1)
+    runAsync {
+        let transcriber = Transcriber(model: model, compute: compute)
+        var loaded = false
+        Vocabulary.warmUp()
+        if format && useFDT && DisfluencyCleaner.shared.isAvailable {
+            DisfluencyCleaner.shared.warmUp()
+        }
+        func milliseconds(since start: Date) -> Double { (Date().timeIntervalSince(start) * 10_000).rounded() / 10 }
+
+        while let line = readLine() {
+            guard let data = line.data(using: .utf8), !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            guard let take = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                fail("each line must be a JSON object")
+            }
+            let screenTexts = take["screen"] as? [String] ?? []
+            let always = take["vocabulary"] as? [String] ?? []
+            var output: [String: Any] = ["id": take["id"] ?? NSNull()]
+
+            var screen: ScreenVocabulary?
+            if !screenTexts.isEmpty || !always.isEmpty {
+                screen = ScreenVocabulary(texts: screenTexts, always: always)
+                output["vocabularyTerms"] = screen?.terms.count ?? 0
+            }
+
+            if let transcript = take["transcript"] as? String {
+                let started = Date()
+                output["raw"] = transcript
+                output["text"] = Dictation.text(from: transcript, format: format, useFDT: useFDT, screen: screen)
+                output["formatMs"] = milliseconds(since: started)
+            } else if let path = take["wav"] as? String {
+                if !loaded {
+                    try await transcriber.load { message in Log.info(message) }
+                    loaded = true
+                }
+                let samples = try AudioConverter().resampleAudioFile(path: path)
+                if screen != nil {
+                    // As in the app, this happens while the user is still talking.
+                    try await transcriber.loadVocabularySupport()
+                    let started = Date()
+                    let plan = await transcriber.prepareVocabulary(screen?.terms ?? [])
+                    screen?.plan = plan
+                    output["vocabularyPrepareMs"] = milliseconds(since: started)
+                }
+                // What the app times: from the end of the take to the text being ready to paste.
+                // The fastest of `--runs`, so that a busy machine does not pass for a slow change.
+                var fastest = Double.infinity
+                for _ in 0..<runs {
+                    let started = Date()
+                    let transcript = try await transcriber.transcribe(samples, plan: screen?.plan)
+                    let formatStarted = Date()
+                    let text = Dictation.text(from: transcript.text, format: format, useFDT: useFDT, screen: screen)
+                    output["formatMs"] = milliseconds(since: formatStarted)
+                    fastest = min(fastest, milliseconds(since: started))
+                    output["raw"] = transcript.text
+                    output["text"] = text
+                    output["vocabularyFixes"] = transcript.fixes
+                    output["checkedVocabulary"] = transcript.checkedVocabulary
+                    await transcriber.settle()
+                }
+                output["transcribeMs"] = fastest
+                output["audioSeconds"] = Double(samples.count) / Recorder.targetSampleRate
+            } else {
+                fail("each line needs \"wav\" or \"transcript\"")
+            }
+            let encoded = try JSONSerialization.data(withJSONObject: output, options: [.sortedKeys])
+            FileHandle.standardOutput.write(encoded + Data("\n".utf8))
+        }
+    }
+
+case "batch-transcribe":
+    // batch-transcribe <manifest.json> [--model id] [--split dev|test|all] [--raw] [--no-fdt] [--use-vocab]
+    let rest = Array(arguments.dropFirst())
+    guard let manifestPath = rest.first, !manifestPath.hasPrefix("--") else {
+        fail("usage: batch-transcribe <manifest.json> [--model id] [--split dev|test|all] [--raw] [--no-fdt] [--use-vocab]")
+    }
+    let model = resolveModel(rest)
+    let splitFilter = value(of: "--split", in: rest) ?? "all"
+    let rawOnly = rest.contains("--raw")
+    let useFDT = !rest.contains("--no-fdt") && !rawOnly
+    let useVocab = rest.contains("--use-vocab")
+    runAsync {
+        let data = try Data(contentsOf: URL(fileURLWithPath: manifestPath))
+        let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
+        let transcriber = Transcriber(model: model, compute: .ane)
+        try await transcriber.load { message in Log.info(message) }
+        if useVocab { try await transcriber.loadVocabularySupport() }
+        if useFDT { DisfluencyCleaner.shared.warmUp() }
+
+        var results: [[String: Any]] = []
+        for row in rows {
+            if splitFilter != "all", (row["split"] as? String) != splitFilter { continue }
+            guard let wav = row["wavPath"] as? String else { continue }
+            let samples = try AudioConverter().resampleAudioFile(path: wav)
+            let vocabTerms = ((row["axContext"] as? [String]) ?? []) + ((row["dictionaryContext"] as? [String]) ?? [])
+            let terms = Array(NSOrderedSet(array: vocabTerms).compactMap { $0 as? String }.prefix(50))
+            let plan = (useVocab && !terms.isEmpty) ? await transcriber.prepareVocabulary(terms.filter { !$0.contains(where: \.isNumber) }) : nil
+
+            let t0 = Date()
+            let transcript = try await transcriber.transcribe(samples, plan: plan)
+            let raw = transcript.text
+            var text = raw
+            if !rawOnly {
+                if useFDT { text = DisfluencyCleaner.shared.clean(text) }
+                text = Formatter.format(text)
+            }
+            if useVocab && !terms.isEmpty {
+                text = Vocabulary.snap(text, to: terms)
+                text = Vocabulary.soundAlike(text, phrases: Vocabulary.phraseIndex(from: terms))
+            }
+            let ms = (Date().timeIntervalSince(t0) * 1000).rounded()
+            results.append([
+                "id": row["id"] ?? "",
+                "split": row["split"] ?? "",
+                "raw": raw,
+                "text": text,
+                "ms": ms,
+            ])
+        }
+        printJSON(results)
     }
 
 case "download":
@@ -120,11 +251,14 @@ case "check-hotkey":
 case nil, "daemon":
     Paths.ensureDirectories()
     Log.writesToFile = true
+    let reopenNotification = Notification.Name("com.yap-dictate.app.reopen")
     if let bundleID = Bundle.main.bundleIdentifier {
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
         if !others.isEmpty {
-            Log.info("yap is already running (pid \(others[0].processIdentifier))")
+            Log.info("Yap is already running (pid \(others[0].processIdentifier)); bringing window to front")
+            DistributedNotificationCenter.default().postNotificationName(
+                reopenNotification, object: nil, userInfo: nil, deliverImmediately: true)
             exit(0)
         }
     }

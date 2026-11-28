@@ -1,0 +1,198 @@
+import SwiftUI
+import XCTest
+
+@testable import yap_helper
+
+/// Renders every screen of the Yap window in light and dark appearance, from made-up state so
+/// nothing personal ends up in a picture. Doubles as a way to eyeball the window: the PNGs land
+/// in $TMPDIR/yap-window-previews. (The glass behind the window only exists on screen, so the
+/// previews show it as a flat tint.)
+final class WindowPreviewTests: XCTestCase {
+    @MainActor
+    func testEveryScreenRenders() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("yap-window-previews")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let screens: [(String, CGSize, (AppStore) -> Void)] = [
+            ("walkthrough-1", Self.compact, { $0.showOnboarding = true; $0.pinnedDemoPhase = .landed }),
+            ("walkthrough-1-listening", Self.compact, { $0.showOnboarding = true; $0.pinnedDemoPhase = .listening }),
+            ("walkthrough-2", Self.compact, {
+                $0.showOnboarding = true
+                $0.onboardingStep = 1
+                $0.state.accessibility = false
+                $0.state.microphone = "not requested"
+            }),
+            ("walkthrough-3", Self.compact, {
+                $0.showOnboarding = true
+                $0.onboardingStep = 2
+                $0.pinnedDemoPhase = .waiting
+            }),
+            ("home", Self.compact, { _ in }),
+            ("home-listening", Self.compact, { $0.isRecordingDictation = true; $0.phaseLabel = "Listening…" }),
+            ("home-first-run", Self.compact, { $0.setHistory([]); $0.pinnedDemoPhase = .waiting }),
+            ("home-needs-access", Self.compact, {
+                $0.state.accessibility = false
+                $0.phaseLabel = "Needs Accessibility access"
+                $0.statusColor = .orange
+            }),
+            ("home-off", Self.compact, {
+                $0.config.paused = true
+                $0.phaseLabel = "Off"
+                $0.statusColor = .gray
+            }),
+            ("history", Self.compact, { $0.selectedTab = .history }),
+            ("history-empty", Self.compact, { $0.selectedTab = .history; $0.setHistory([]) }),
+            ("settings", CGSize(width: 680, height: 1560), { $0.selectedTab = .settings }),
+        ]
+
+        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            for (screen, size, configure) in screens {
+                let store = Self.sampleStore()
+                configure(store)
+                let image = try render(store, size: size, appearance: appearance)
+                XCTAssertEqual(image.pixelsWide, Int(size.width) * 2, screen)
+                let png = try XCTUnwrap(image.representation(using: .png, properties: [:]), screen)
+                try png.write(to: directory.appendingPathComponent("\(screen)-\(name).png"))
+            }
+        }
+        print("Window previews: \(directory.path)")
+    }
+
+    /// The top bar must share the traffic lights' centre line, whatever macOS draws them at.
+    @MainActor
+    func testTopBarIsMeasuredFromTheTrafficLights() throws {
+        let window = SettingsWindowController.makeWindow()
+        let chrome = WindowChrome.measure(window)
+        let close = try XCTUnwrap(window.standardWindowButton(.closeButton))
+        let centre = window.frame.height - close.convert(close.bounds, to: nil).midY
+        XCTAssertEqual(chrome.barHeight / 2, centre, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(chrome.barHeight, 36, "the bar has to fit the tab switcher")
+        let zoom = try XCTUnwrap(window.standardWindowButton(.zoomButton))
+        XCTAssertGreaterThan(chrome.leadingInset, zoom.convert(zoom.bounds, to: nil).maxX)
+    }
+
+    /// Settings' Form scroll view must stay strictly below the top bar so it never scrolls over
+    /// or blocks clicks on the tab switcher.
+    @MainActor
+    func testSettingsScrollViewStaysBelowTopBar() throws {
+        let store = Self.sampleStore()
+        store.selectedTab = .settings
+        let window = SettingsWindowController.makeWindow()
+        let chrome = WindowChrome.measure(window)
+        let hosting = NSHostingController(rootView: MainWindowView(store: store, chrome: chrome))
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        window.contentViewController = hosting
+        window.setContentSize(SettingsWindowController.defaultSize)
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+
+        func findScrollViews(_ view: NSView) -> [NSScrollView] {
+            var found: [NSScrollView] = []
+            if let sv = view as? NSScrollView { found.append(sv) }
+            for sub in view.subviews { found.append(contentsOf: findScrollViews(sub)) }
+            return found
+        }
+        let scrollViews = findScrollViews(hosting.view)
+        XCTAssertFalse(scrollViews.isEmpty)
+        let maxTopY = window.frame.height - chrome.barHeight + 0.5
+        for sv in scrollViews {
+            let rect = sv.convert(sv.bounds, to: nil)
+            XCTAssertLessThanOrEqual(rect.maxY, maxTopY, "ScrollView bled into the top bar")
+        }
+    }
+
+    func testHistoryIsGroupedByDay() throws {
+        let calendar = Calendar.current
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 15)))
+        let hoursAgo: [Double] = [0.5, 2, 26, 30, 216]
+        let entries = hoursAgo.map { Self.entry("Take \($0)", at: now.addingTimeInterval(-$0 * 3600), ms: 50) }
+        let days = HistoryDay.group(entries, now: now, calendar: calendar)
+        XCTAssertEqual(Array(days.map(\.title).prefix(2)), ["Today", "Yesterday"])
+        XCTAssertEqual(days.map(\.items.count), [2, 2, 1])
+
+        let stats = DictationStats(days: days)
+        XCTAssertEqual(stats.title, "Today")
+        XCTAssertEqual(stats.dictations, 2)
+        XCTAssertEqual(stats.words, 4)
+        XCTAssertEqual(stats.averageMs, 50)
+
+        // A day with nothing dictated yet falls back to everything recent.
+        let later = DictationStats(days: HistoryDay.group(entries, now: now.addingTimeInterval(86_400), calendar: calendar))
+        XCTAssertEqual(later.title, "Recently")
+        XCTAssertEqual(later.dictations, 5)
+    }
+
+    // MARK: - Helpers
+
+    private static let compact = CGSize(width: 680, height: 400)
+
+    private static func entry(_ text: String, raw: String? = nil, at date: Date, ms: Double, delivery: String = "pasted")
+        -> HistoryEntry
+    {
+        HistoryEntry(
+            at: ISO8601DateFormatter().string(from: date), text: text, raw: raw, audioSeconds: 3, transcribeMs: ms,
+            delivery: delivery)
+    }
+
+    @MainActor
+    private static func sampleStore() -> AppStore {
+        var state = DaemonState()
+        state.phase = "ready"
+        state.model = ModelID.v2.rawValue
+        state.modelReady = true
+        state.hotkey = "fn"
+        state.hotkeyActive = true
+        state.accessibility = true
+        state.microphone = "granted"
+
+        var config = Config()
+        config.vocabulary = ["Supabase", "FluidAudio", "Parakeet", "Tailscale"]
+        config.replacements = ["clod code": "Claude Code"]
+
+        let store = AppStore(config: config, state: state)
+        store.showOnboarding = false
+        store.fnKeyFree = true
+        store.phaseLabel = "Ready"
+        store.statusColor = .green
+        let now = Date()
+        store.setHistory([
+            entry("Thursday works. Let’s meet at 10:30, the usual place.", at: now.addingTimeInterval(-90), ms: 52),
+            entry(
+                "Can you move the standup to eleven? I have the dentist first thing.",
+                raw: "um can you move the stand up to eleven I have the dentist first thing",
+                at: now.addingTimeInterval(-1500), ms: 58),
+            entry("Sounds good.", at: now.addingTimeInterval(-4000), ms: 47, delivery: "copied"),
+            entry(
+                "1. Renew the passport\n2. Book the airport cab\n3. Water the plants",
+                at: now.addingTimeInterval(-90_000), ms: 61),
+            entry("Remind me to call the bank on Monday.", at: now.addingTimeInterval(-96_000), ms: 55),
+        ])
+        return store
+    }
+
+    /// Hosts the real window content off screen and captures what it draws.
+    @MainActor
+    private func render(_ store: AppStore, size: CGSize, appearance: NSAppearance.Name) throws -> NSBitmapImageRep {
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: appearance)
+        let host = NSHostingView(rootView: MainWindowView(store: store))
+        host.sizingOptions = []
+        host.frame = NSRect(origin: .zero, size: size)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        // Let `onChange(initial:)` and the first layout pass settle.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        host.layoutSubtreeIfNeeded()
+
+        let bitmap = try XCTUnwrap(
+            NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(size.width) * 2, pixelsHigh: Int(size.height) * 2,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0))
+        bitmap.size = size
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        return bitmap
+    }
+}
