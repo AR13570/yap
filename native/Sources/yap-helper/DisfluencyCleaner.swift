@@ -549,8 +549,10 @@ final class DisfluencyCleaner: @unchecked Sendable {
                 continue
             }
 
-            // 2) Missing sentence end in run-on transcripts (never removes existing ASR punctuation)
+            // 2) Missing sentence end in run-on transcripts (never removes existing ASR punctuation
+            //    and never splits right after a dotted filename/version like `Updater.swift` or `v0.1.7`)
             if !hasAnyPunct,
+                !token.contains("."),
                 !isGlueWord,
                 remaining >= 1,
                 (pred.boundaryClass == 2 || pred.boundaryClass == 3),

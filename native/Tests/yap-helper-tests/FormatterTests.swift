@@ -446,10 +446,30 @@ final class FormatterTests: XCTestCase {
             SentenceRepairer.shared.repair(
                 "Can you email the landlord? Can you text the landlord about the leaking sink before Friday?"),
             "Can you text the landlord about the leaking sink before Friday?")
-        let keep1 = "Can you build the app? Can you test the app on Apple Silicon to verify the updater?"
-        XCTAssertEqual(SentenceRepairer.shared.repair(keep1), keep1)
-        let keep2 = "Can you check the logs? Can you summarize the logs and send them to the team before standup?"
-        XCTAssertEqual(SentenceRepairer.shared.repair(keep2), keep2)
+        // 3-attempt uncued false-start chain
+        XCTAssertEqual(
+            SentenceRepairer.shared.repair(
+                "Can you run auto update? Can you check auto update? Can you build an auto-updater that checks GitHub releases?"),
+            "Can you build an auto-updater that checks GitHub releases?")
+        // Equal-length 1-slot uncued revisions
+        XCTAssertEqual(
+            SentenceRepairer.shared.repair("Is there season three in Chainsaw Man? Is there season two in Chainsaw Man?"),
+            "Is there season two in Chainsaw Man?")
+        XCTAssertEqual(SentenceRepairer.shared.repair("Meet me at 5. Meet me at 6."), "Meet me at 6.")
+        XCTAssertEqual(SentenceRepairer.shared.repair("Send it to John. Send it to Sarah."), "Send it to Sarah.")
+        XCTAssertEqual(SentenceRepairer.shared.repair("Open the settings tab. Open the history tab."), "Open the history tab.")
+        // Hard negatives: two-step commands, continuation openers, and parallel multi-platform tests
+        for keep in [
+            "Can you build the app? Can you test the app on Apple Silicon to verify the updater?",
+            "Can you check the logs? Can you summarize the logs and send them to the team before standup?",
+            "Let's test it on macOS 14. Let's test it on macOS 15.",
+            "Does it work on macOS 14? Does it work on macOS 15?",
+            "Run it on Node 20. Run it on Node 22.",
+            "Check region A. Check region B.",
+            "We should use SQLite. And set the limit to 20 requests per second.",
+        ] {
+            XCTAssertEqual(SentenceRepairer.shared.repair(keep), keep)
+        }
     }
 
     func testIMeanSlotAndPhraseSelfCorrections() {
@@ -482,6 +502,90 @@ final class FormatterTests: XCTestCase {
             "Call John, I mean, tomorrow, not today.",
             "The code is messy. I mean, we should probably refactor it eventually.",
             "I mean it works great.",
+        ] {
+            assertFormats(unchanged, unchanged)
+        }
+    }
+
+    func testComprehensiveCuedInlineAndMultiCorrections() {
+        // Multi-cue slot & phrase repairs
+        assertFormats("Meet at 3 PM. I meant 4 PM.", "Meet at 4 PM.")
+        assertFormats("Send it to John. Sorry, Sarah.", "Send it to Sarah.")
+        assertFormats("Check line 42. Sorry, line 52.", "Check line 52.")
+        assertFormats("Send it to John. Actually, send it to Sarah.", "Send it to Sarah.")
+        assertFormats("Use Redis for caching. Actually, use SQLite for caching.", "Use SQLite for caching.")
+        assertFormats("Let's meet Tuesday at 3. Wait, Wednesday at 4.", "Let's meet Wednesday at 4.")
+        assertFormats("Allocate 5 GB of RAM. Wait, 10 GB.", "Allocate 10 GB of RAM.")
+        assertFormats("Set the timeout to 10 seconds. No, 30 seconds.", "Set the timeout to 30 seconds.")
+        assertFormats("Send it to John, no wait, Sarah.", "Send it to Sarah.")
+        assertFormats("Ship on Tuesday. Wait, no, Wednesday.", "Ship on Wednesday.")
+        assertFormats("Open Settings, my bad, open History.", "Open History.")
+        assertFormats("Call Alex, or rather, message Alex on Slack.", "Message Alex on Slack.")
+        assertFormats("Let's meet at 3. Make it 4.", "Let's meet at 4.")
+        assertFormats("Let's meet at 5, scratch that, 6.", "Let's meet at 6.")
+
+        // Delayed interior slot repairs (slip earlier in S1)
+        assertFormats("Let's meet on Tuesday in the conference room. I mean Wednesday.", "Let's meet on Wednesday in the conference room.")
+        assertFormats("Send the invoice to John before Friday. Sorry, Sarah.", "Send the invoice to Sarah before Friday.")
+        assertFormats("Set the timeout to 5 seconds for retries. Actually, 15 seconds.", "Set the timeout to 15 seconds for retries.")
+        assertFormats("Change the button to blue in the header. No, orange.", "Change the button to orange in the header.")
+        assertFormats("Update App.swift before the release. Sorry, Updater.swift.", "Update Updater.swift before the release.")
+        assertFormats("Change the font size to 14 pixels. No, 16.", "Change the font size to 16 pixels.")
+        assertFormats("The cap is $50 per user. Actually, $100.", "The cap is $100 per user.")
+        assertFormats("We got 20% conversion last week. Sorry, 30%.", "We got 30% conversion last week.")
+        assertFormats("Let's meet at 3:30 in the lobby. I mean 4:30.", "Let's meet at 4:30 in the lobby.")
+        assertFormats("Deploy to staging before noon. Wait, production.", "Deploy to production before noon.")
+        assertFormats("Move the sidebar to the left side. Actually, right.", "Move the sidebar to the right side.")
+        assertFormats("Switch the app to light mode. No, dark.", "Switch the app to dark mode.")
+
+        // Inline mid-sentence slot repairs
+        assertFormats("Can you send it to John, sorry, Sarah, before standup?", "Can you send it to Sarah before standup?")
+        assertFormats("Set the timeout to 5 seconds, actually 15 seconds, so it doesn't flake.", "Set the timeout to 15 seconds so it doesn't flake.")
+        assertFormats("Check season three, I mean season two, of Chainsaw Man when you get a chance.", "Check season two of Chainsaw Man when you get a chance.")
+        assertFormats("Update the button to blue, no, orange, in the settings header.", "Update the button to orange in the settings header.")
+        assertFormats("Move the meeting from Tuesday, wait Wednesday, to Friday.", "Move the meeting from Wednesday to Friday.")
+        assertFormats("Deploy to staging, no wait production, before lunch.", "Deploy to production before lunch.")
+        assertFormats("Use App.swift, no Updater.swift, for the check.", "Use Updater.swift for the check.")
+
+        // "not X" retractions (without "I mean")
+        assertFormats("We should ship Friday, no not Friday, Monday.", "We should ship Monday.")
+        assertFormats("Update App.swift, not App.swift, Updater.swift.", "Update Updater.swift.")
+        assertFormats("Book the flight for Tuesday, sorry not Tuesday, Thursday.", "Book the flight for Thursday.")
+        assertFormats("Check season three, no not season three, season two.", "Check season two.")
+        assertFormats("We should ship on Friday. No, not Friday, Monday.", "We should ship on Monday.")
+
+        // Trailing "<new>, I mean." / "<new>, sorry."
+        assertFormats("Let's meet at 3. 4, I mean.", "Let's meet at 4.")
+        assertFormats("Send it to John. Sarah, I mean.", "Send it to Sarah.")
+        assertFormats("Ship on Friday. Monday, I mean.", "Ship on Monday.")
+        assertFormats("Meet at 3 PM. 4 PM, I mean.", "Meet at 4 PM.")
+        assertFormats("Ship on Friday. Monday, sorry.", "Ship on Monday.")
+
+        // Chained & multiple independent corrections in the same clip
+        assertFormats("Let's meet at 3. I mean 4. Actually, make it 5.", "Let's meet at 5.")
+        assertFormats("Send it to John, no Sarah, actually Priya.", "Send it to Priya.")
+        assertFormats("Ship on Tuesday. Wait, no, Wednesday. Sorry, Thursday.", "Ship on Thursday.")
+        assertFormats("Send it to John, no, Sarah, actually, Priya, before standup.", "Send it to Priya before standup.")
+        assertFormats("Set the timeout to 5 seconds. Actually, 10 seconds. Wait, make it 15 seconds.", "Set the timeout to 15 seconds.")
+        assertFormats(
+            "Send the deck to John. I mean Sarah. And schedule the review for Tuesday. Sorry, Thursday.",
+            "Send the deck to Sarah. And schedule the review for Thursday.")
+        assertFormats(
+            "We should use Redis. Actually, no, use SQLite. And set the limit to 10, I mean 20, requests per second.",
+            "We should use SQLite. And set the limit to 20 requests per second.")
+        assertFormats(
+            "Book a table for 4. Make it 6. Put it under John, sorry, Sarah, and set the time to 7 PM. I mean 8 PM.",
+            "Book a table for 6. Put it under Sarah and set the time to 8 PM.")
+
+        // Hard negatives: MUST stay untouched
+        for unchanged in [
+            "I tried it yesterday. Actually, it worked way better than expected.",
+            "I missed the call. Sorry, I was in a meeting.",
+            "We shipped v0.1.5 yesterday. Wait, did we notarize v0.1.5 too?",
+            "Send it to John, not Sarah.",
+            "We use Docker, not Podman.",
+            "Did John go? No, Sarah went.",
+            "Send it to John. Sorry, thanks.",
         ] {
             assertFormats(unchanged, unchanged)
         }

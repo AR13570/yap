@@ -374,6 +374,14 @@ enum Vocabulary {
         for (idx, range) in tokens.enumerated() {
             let word = String(text[range])
             guard word.count >= 4 else { continue }
+            // Never harvest a filename stem (`Updater` in `Updater.swift`) as a prose entity target;
+            // otherwise everyday verbs like "Update" get rewritten to "Updater".
+            if range.upperBound < text.endIndex, text[range.upperBound] == ".",
+                idx + 1 < tokens.count,
+                tokens[idx + 1].lowerBound == text.index(after: range.upperBound)
+            {
+                continue
+            }
             let lower = word.lowercased()
             let midSentenceCap: Bool
             if idx > 0, word.first?.isUppercase == true, !word.allSatisfy(\.isUppercase), !nonEntityCaps.contains(lower) {
@@ -477,10 +485,14 @@ enum Vocabulary {
                             continue
                         }
                         // Two distinct known names ("Johnathan" & "Jonathan", "Christina" & "Christine", "Stephen" & "Stephan"):
-                        // never overwrite a real everyday/dictionary word unless `surface` is a strict prefix/typo of an
+                        // never overwrite a real everyday/dictionary word unless `surface` is mid-sentence (not just
+                        // sentence-initial capitalization like "Update ...") and is a strict prefix typo of an
                         // unusual (non-dictionary) target ("Mayan" -> "Mayank")!
                         if surfaceEveryday {
-                            let isPrefixTypo = !target.knownWord && target.norm.count == surfaceNorm.count + 1
+                            let isSentenceStart = index == 0
+                                || text[tokens[index - 1].upperBound..<spanRange.lowerBound].contains(where: { ".!?\n:".contains($0) })
+                            let isPrefixTypo = !isSentenceStart && !target.knownWord
+                                && target.norm.count == surfaceNorm.count + 1
                                 && target.norm.starts(with: surfaceNorm)
                             guard isPrefixTypo else { continue }
                         }

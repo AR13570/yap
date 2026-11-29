@@ -34,6 +34,7 @@ final class SentenceRepairer: @unchecked Sendable {
     ]
     private static let additiveOrContrastWords: Set<String> = [
         "also", "too", "instead", "either", "separately", "plus", "next", "then",
+        "and", "or", "but", "so", "second", "third", "finally",
     ]
 
     var isAvailable: Bool {
@@ -78,27 +79,33 @@ final class SentenceRepairer: @unchecked Sendable {
     }
 
     private func repairParagraph(_ paragraph: String, model: MLModel) -> String {
-        let sentences = splitSentences(paragraph)
-        guard sentences.count >= 2 else { return paragraph }
+        var current = paragraph
+        // Loop up to 4 passes so 3-attempt uncued chains (A -> B -> C) collapse cleanly to C.
+        for _ in 0..<4 {
+            let sentences = splitSentences(current)
+            guard sentences.count >= 2 else { break }
 
-        var drop = [Bool](repeating: false, count: sentences.count)
-        for i in 0..<(sentences.count - 1) {
-            let s1 = sentences[i]
-            let s2 = sentences[i + 1]
-            guard isCandidatePair(s1, s2) else { continue }
-            let prob = predictDropProbability(s1: s1, s2: s2, model: model)
-            if prob >= dropProbThreshold {
-                drop[i] = true
+            var drop = [Bool](repeating: false, count: sentences.count)
+            for i in 0..<(sentences.count - 1) {
+                let s1 = sentences[i]
+                let s2 = sentences[i + 1]
+                guard isCandidatePair(s1, s2) else { continue }
+                let prob = predictDropProbability(s1: s1, s2: s2, model: model)
+                if prob >= dropProbThreshold {
+                    drop[i] = true
+                }
             }
-        }
 
-        guard drop.contains(true) else { return paragraph }
-        var kept: [String] = []
-        kept.reserveCapacity(sentences.count)
-        for (idx, s) in sentences.enumerated() where !drop[idx] {
-            kept.append(s)
+            guard drop.contains(true) else { break }
+            var kept: [String] = []
+            kept.reserveCapacity(sentences.count)
+            for (idx, s) in sentences.enumerated() where !drop[idx] {
+                kept.append(s)
+            }
+            guard !kept.isEmpty else { break }
+            current = kept.joined(separator: " ")
         }
-        return kept.isEmpty ? paragraph : kept.joined(separator: " ")
+        return current
     }
 
     private func splitSentences(_ text: String) -> [String] {

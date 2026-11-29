@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.7
+
+- **Comprehensive spoken self-corrections (single, inline, chained, and multi-correction clips):**
+  - Supports all natural spoken repair cues (`I mean`, `I meant`, `sorry`, `actually`, `wait`, `no`, `no wait`, `wait no`, `actually no`, `my bad`, `or rather`, `make it`, `scratch that`) without wiping the whole sentence when only a single slot or phrase was revised.
+  - Adds inline mid-sentence parenthetical repairs (*"Can you send it to John, sorry, Sarah, before standup?"*), delayed interior slot repairs (*"Let's meet on Tuesday in the conference room. I mean Wednesday."*), `"not X"` retractions without `"I mean"` (*"Update App.swift, not App.swift, Updater.swift."*), trailing `"X, I mean."` / `"X, sorry."`, and multi-step chained or independent corrections inside a single voice clip.
+  - Upgraded `YapRepair-22M` to v2 with multi-pass 3-attempt false-start collapse and equal-length 1-slot uncued revisions (*"Meet me at 5. Meet me at 6."*, *"Open the settings tab. Open the history tab."*) while keeping parallel multi-platform commands (*"Let's test it on macOS 14. Let's test it on macOS 15."*) and two-step instructions untouched.
+  - Prevented `Vocabulary.unifyWithinNote` from rewriting prose verbs like `"Update"` into code filename stems like `"Updater"` (from `Updater.swift`), and prevented stray sentence breaks after dotted code filenames.
+
 ## 0.1.6
 
 - **Phrase & slot-level `"I mean …"` self-corrections:** Handles spoken mid-phrase corrections like *"Is there season three in Chainsaw Man? In I mean season two in Chainsaw Man?"* → *"Is there season two in Chainsaw Man?"*, *"Let's meet on Tuesday at 5. I mean Wednesday at 5."*, and *"Send it to John. I mean Sarah."* before filler cleanup strips `"I mean"`.
