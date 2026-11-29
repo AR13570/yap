@@ -42,7 +42,21 @@ final class WindowPreviewTests: XCTestCase {
             }),
             ("history", Self.compact, { $0.selectedTab = .history }),
             ("history-empty", Self.compact, { $0.selectedTab = .history; $0.setHistory([]) }),
-            ("settings", CGSize(width: 680, height: 1560), { $0.selectedTab = .settings }),
+            ("settings", CGSize(width: 680, height: 1780), { $0.selectedTab = .settings }),
+            ("home-update-available", Self.compact, {
+                $0.dismissedUpdateTag = nil
+                $0.updateStatus = .available(UpdaterTests.sampleRelease())
+            }),
+            ("home-update-downloading", Self.compact, {
+                $0.dismissedUpdateTag = nil
+                $0.updateStatus = .downloading(UpdaterTests.sampleRelease(), progress: 0.42)
+            }),
+            ("settings-update-ready", CGSize(width: 680, height: 2000), {
+                $0.dismissedUpdateTag = nil
+                $0.selectedTab = .settings
+                $0.config.autoUpdate = true
+                $0.updateStatus = .waitingForIdle(UpdaterTests.sampleRelease())
+            }),
         ]
 
         for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {

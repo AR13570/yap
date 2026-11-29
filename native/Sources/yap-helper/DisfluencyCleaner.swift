@@ -187,6 +187,14 @@ final class DisfluencyCleaner: @unchecked Sendable {
             }
         }
 
+        // Pass 2b: Sentence-atomic repair gate for short non-final sentences (2...10 words).
+        // When the neural tagger predicts a multi-word sentence-level false-start repair, either
+        // drop the entire false-start sentence cleanly (and capitalize the replacement sentence)
+        // or revert partial non-filler deletions so we never emit a half-deleted garbled fragment.
+        if isJointModel {
+            applySentenceAtomicRepairGate(words: words, preds: &preds)
+        }
+
         // 1) Filter kept words and apply action head (KEEP / DELETE / STRIP_COMMA / CAPITALIZE).
         var kept: [KeptToken] = []
         kept.reserveCapacity(words.count)
@@ -236,6 +244,85 @@ final class DisfluencyCleaner: @unchecked Sendable {
         "spreadsheet", "screenshot", "screenshots", "background", "foreground", "dashboard", "dashboards",
         "whiteboard", "runtime", "uptime", "downtime", "lifetime", "download", "upload", "payload", "workload",
     ]
+
+    private static let atomicSkipFillers: Set<String> = [
+        "um", "uh", "uhm", "erm", "hmm", "like", "you", "know", "i", "mean", "basically", "actually", "literally",
+        "so", "well", "okay", "ok", "right",
+    ]
+
+    /// Enforces all-or-nothing sentence deletion when the neural tagger predicts a multi-word
+    /// false-start repair on a short non-final sentence (2...10 words). Normal filler-word
+    /// deletions ("Um", "like", "you know") stay untouched.
+    private func applySentenceAtomicRepairGate(words: [String], preds: inout [WordPrediction]) {
+        guard words.count >= 4 else { return }
+        var sentences: [Range<Int>] = []
+        var start = 0
+        for i in 0..<words.count {
+            let trimmed = words[i].trimmingCharacters(in: CharacterSet(charactersIn: "\"')]"))
+            if let last = trimmed.last, ".!?".contains(last) {
+                sentences.append(start..<(i + 1))
+                start = i + 1
+            }
+        }
+        if start < words.count {
+            sentences.append(start..<words.count)
+        }
+        guard sentences.count >= 2 else { return }
+
+        for sIdx in 0..<(sentences.count - 1) {
+            let range = sentences[sIdx]
+            let nextRange = sentences[sIdx + 1]
+            let len = range.count
+            guard (2...10).contains(len), nextRange.count >= len else { continue }
+
+            var deletedIndices: [Int] = []
+            var nonFillerDeleted = 0
+            var probSum: Float = 0
+            var minProb: Float = 1.0
+
+            for i in range {
+                let p = preds[i].deleteProb
+                probSum += p
+                if p < minProb { minProb = p }
+                if preds[i].action == 1 {
+                    deletedIndices.append(i)
+                    let bare = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                    if !Self.atomicSkipFillers.contains(bare) {
+                        nonFillerDeleted += 1
+                    }
+                }
+            }
+
+            // Leave ordinary single-word / filler-only deletions untouched.
+            guard nonFillerDeleted >= 1 else { continue }
+
+            let meanProb = probSum / Float(len)
+            let deletedFrac = Float(deletedIndices.count) / Float(len)
+            let shouldDropWholeSentence =
+                (meanProb >= 0.72 && minProb >= 0.35)
+                || (deletedFrac >= 0.70 && meanProb >= 0.68 && minProb >= 0.25)
+
+            if shouldDropWholeSentence {
+                for i in range {
+                    preds[i].action = 1
+                }
+                // Ensure the replacement sentence opens capitalized if it was lowercase.
+                let nextFirst = nextRange.lowerBound
+                if preds[nextFirst].action == 0, words[nextFirst].first?.isLowercase == true {
+                    preds[nextFirst].action = 3
+                }
+            } else if deletedFrac >= 0.55 && deletedFrac < 1.0 && len >= 4 {
+                // Only revert when >55% of a short sentence was deleted (a broken half-deleted
+                // sentence repair that missed the full-sentence gate), never ordinary 2-word stutters.
+                for i in deletedIndices {
+                    let bare = words[i].lowercased().trimmingCharacters(in: .punctuationCharacters)
+                    if !Self.atomicSkipFillers.contains(bare) {
+                        preds[i].action = 0
+                    }
+                }
+            }
+        }
+    }
 
     private func applyClosedEdits(_ kept: inout [KeptToken]) {
         // High-precision compound merge only ("team work" -> "teamwork"):

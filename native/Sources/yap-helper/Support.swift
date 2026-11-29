@@ -130,6 +130,10 @@ struct Config: Codable, Equatable {
     var screenContext = true
     /// Watch briefly after pasting and automatically learn spelling fixes you make.
     var learnFromEdits = true
+    /// Check GitHub Releases in the background and notify when a newer version is available.
+    var checkForUpdates = true
+    /// Automatically download, verify, install, and relaunch when a newer release is found.
+    var autoUpdate = false
     /// Words to always listen for, in addition to those on screen.
     var vocabulary: [String] = []
     /// Log extra detail, including the words picked from the screen. Off by default.
@@ -155,6 +159,8 @@ struct Config: Codable, Equatable {
         sendApps = try c.decodeIfPresent([String].self, forKey: .sendApps) ?? sendApps
         screenContext = try c.decodeIfPresent(Bool.self, forKey: .screenContext) ?? screenContext
         learnFromEdits = try c.decodeIfPresent(Bool.self, forKey: .learnFromEdits) ?? learnFromEdits
+        checkForUpdates = try c.decodeIfPresent(Bool.self, forKey: .checkForUpdates) ?? checkForUpdates
+        autoUpdate = try c.decodeIfPresent(Bool.self, forKey: .autoUpdate) ?? autoUpdate
         vocabulary = try c.decodeIfPresent([String].self, forKey: .vocabulary) ?? vocabulary
         debug = try c.decodeIfPresent(Bool.self, forKey: .debug) ?? debug
         replacements = try c.decodeIfPresent([String: String].self, forKey: .replacements) ?? replacements

@@ -211,8 +211,8 @@ case "batch-transcribe":
             let raw = transcript.text
             var text = raw
             if !rawOnly {
-                if useFDT { text = DisfluencyCleaner.shared.clean(text) }
                 text = Formatter.format(text)
+                if useFDT { text = DisfluencyCleaner.shared.clean(text) }
             }
             if useVocab && !terms.isEmpty {
                 text = Vocabulary.snap(text, to: terms)
@@ -248,7 +248,8 @@ case "check-hotkey":
         fail("\(error)")
     }
 
-case nil, "daemon":
+// `--background` is how the updater relaunches Yap after an automatic update: no window.
+case nil, "daemon", "--background":
     Paths.ensureDirectories()
     Log.writesToFile = true
     let reopenNotification = Notification.Name("com.yap-dictate.app.reopen")

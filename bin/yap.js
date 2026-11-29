@@ -34,6 +34,8 @@ const DEFAULTS = {
   sendApps: [],
   screenContext: true,
   learnFromEdits: true,
+  checkForUpdates: true,
+  autoUpdate: false,
   vocabulary: [],
   debug: false,
   replacements: {},

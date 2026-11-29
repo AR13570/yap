@@ -17,6 +17,7 @@ enum Formatter {
         // "like" goes before the repeats it sat between are looked for: "get a like a response".
         text = fillerLike(text)
         text = restarts(text)
+        text = sentenceRestarts(text)
         text = prefixRepairs(text)
         text = stutters.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
         text = cleanDoubleTo(text)
@@ -36,6 +37,10 @@ enum Formatter {
     // MARK: - Spoken commands
 
     private static let scratchThat = regex(#"[,;:]?\s*\b(?:scratch|strike) that\b[.,;:!?]?\s*"#)
+    /// Unambiguous spoken sentence-level retraction cues when followed by a replacement clause:
+    /// "Ship it today. Wait, no, ship it tomorrow." -> "Ship it tomorrow."
+    private static let retractionCue = regex(
+        #"(?:(?<=[.!?]\s)|(?<=,\s)|^)\b(?:wait,?\s+no|no,?\s+wait|actually,?\s+no|never\s*mind)\b[.,;:!?]?\s+(?=\S)"#)
 
     /// "Let's meet at 5, scratch that, let's meet at 6" → "Let's meet at 6". Drops the sentence
     /// (or the clause, when spoken mid-sentence) before the command.
@@ -51,6 +56,18 @@ enum Formatter {
             let kept = String(text[..<cut])
             let rest = String(text[range.upperBound...])
             text = kept.isEmpty || rest.isEmpty ? kept + rest : kept + " " + rest
+        }
+        while let match = retractionCue.firstMatch(in: text, range: text.fullRange),
+            let range = Range(match.range, in: text)
+        {
+            var before = text[..<range.lowerBound]
+            while let last = before.last, last.isWhitespace || ",.!?".contains(last) { before.removeLast() }
+            guard !before.isEmpty else { break }
+            let cut = before.lastIndex { ".!?\n".contains($0) }.map { text.index(after: $0) } ?? text.startIndex
+            let kept = String(text[..<cut])
+            let rest = String(text[range.upperBound...])
+            let capRest = capitalizedFirst(rest)
+            text = kept.isEmpty ? capRest : kept + " " + capRest
         }
         return text
     }
@@ -259,6 +276,117 @@ enum Formatter {
         text = articleSwitch.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1")
         text = subjectRestart.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$1$2")
         return verbRestart.stringByReplacingMatches(in: text, range: text.fullRange, withTemplate: "$2")
+    }
+
+    private static let danglingEndWords: Set<String> = [
+        "to", "the", "a", "an", "for", "with", "of", "that", "if", "when", "whether", "about", "into", "from",
+        "or", "and", "but", "should", "would", "could", "can", "will", "my", "your", "our", "their", "this",
+        "these", "those",
+    ]
+    private static let emphaticOpeners: Set<String> = [
+        "wait", "really", "seriously", "no", "yes", "yeah", "hey", "oh", "wow", "please", "never", "stop", "hold",
+    ]
+    private static let continuationBlockers: Set<String> = [
+        "also", "too", "and", "or", "but", "then", "next", "instead", "either", "plus", "still", "again",
+    ]
+    private static let trailingContrastBlockers: Set<String> = ["too", "instead", "either"]
+
+    /// High-precision Tier-1 cross-punctuation false-start restarts:
+    /// 1) Verbatim strict-prefix restart across `.`, `?`, or `,` ("Fix the crash. Fix the crash that happens...").
+    /// 2) Syntactically dangling clause before `.` or `?` followed by a restart sharing its opening
+    ///    ("Can you add an option to? Can you add a setting that...").
+    private static func sentenceRestarts(_ input: String) -> String {
+        var text = input
+        var passes = 0
+        while passes < 4 {
+            passes += 1
+            // Split into clause/sentence spans separated by `.`, `?`, `!`, or `,` followed by whitespace.
+            struct Span {
+                let range: Range<String.Index>
+                let words: [String]
+                let terminator: Character?
+            }
+            var spans: [Span] = []
+            var segStart = text.startIndex
+            var i = text.startIndex
+            while i < text.endIndex {
+                let ch = text[i]
+                if ".!?,;\n".contains(ch) {
+                    let next = text.index(after: i)
+                    let isBoundary = ch == "\n" || next == text.endIndex || text[next].isWhitespace
+                    if isBoundary {
+                        let rawSeg = String(text[segStart..<i])
+                        let w = word.matches(in: rawSeg, range: rawSeg.fullRange)
+                            .compactMap { Range($0.range, in: rawSeg) }
+                            .map { rawSeg[$0].lowercased().replacingOccurrences(of: "’", with: "'") }
+                        if !w.isEmpty {
+                            spans.append(Span(range: segStart..<next, words: w, terminator: ch))
+                        }
+                        var after = next
+                        while after < text.endIndex && text[after] == " " { after = text.index(after: after) }
+                        segStart = after
+                        i = after
+                        continue
+                    }
+                }
+                i = text.index(after: i)
+            }
+            if segStart < text.endIndex {
+                let rawSeg = String(text[segStart..<text.endIndex])
+                let w = word.matches(in: rawSeg, range: rawSeg.fullRange)
+                    .compactMap { Range($0.range, in: rawSeg) }
+                    .map { rawSeg[$0].lowercased().replacingOccurrences(of: "’", with: "'") }
+                if !w.isEmpty {
+                    spans.append(Span(range: segStart..<text.endIndex, words: w, terminator: nil))
+                }
+            }
+            guard spans.count >= 2 else { break }
+
+            var dropRange: Range<String.Index>?
+            var shouldCapitalizeNext = false
+            for idx in 0..<(spans.count - 1) {
+                let s1 = spans[idx]
+                let s2 = spans[idx + 1]
+                guard let term = s1.terminator, term != "\n", term != "!", term != ";" else { continue }
+                let w1 = s1.words
+                let w2 = s2.words
+                guard (2...8).contains(w1.count), w2.count > w1.count else { continue }
+                if w1.contains(where: { numberWordSet.contains($0) || $0.first?.isNumber == true }) { continue }
+                if w1.count <= 2, let first = w1.first, emphaticOpeners.contains(first) { continue }
+
+                // Tier 1a: exact strict-prefix restart across `.`, `?`, or `,` (require >=3 words across `,`).
+                let minPrefixLen = term == "," ? 3 : 2
+                let isVerbatimPrefix = w1.count >= minPrefixLen && Array(w2.prefix(w1.count)) == w1
+                if isVerbatimPrefix {
+                    let tail = Array(w2.dropFirst(w1.count))
+                    if let firstTail = tail.first, continuationBlockers.contains(firstTail) { continue }
+                    if let lastTail = tail.last, trailingContrastBlockers.contains(lastTail) { continue }
+                    if tail.count >= 2 && tail.suffix(2) == ["as", "well"] { continue }
+                    dropRange = s1.range.lowerBound..<s2.range.lowerBound
+                    shouldCapitalizeNext = term != "," || s1.range.lowerBound == text.startIndex
+                    break
+                }
+
+                // Tier 1b: syntactically dangling clause before `.` or `?` followed by a restart sharing >=2 opening words.
+                if (term == "." || term == "?"),
+                    let lastW1 = w1.last, danglingEndWords.contains(lastW1),
+                    w2.count >= 3,
+                    Array(w1.prefix(2)) == Array(w2.prefix(2))
+                {
+                    let tail = Array(w2.dropFirst(2))
+                    if let firstTail = tail.first, continuationBlockers.contains(firstTail) { continue }
+                    dropRange = s1.range.lowerBound..<s2.range.lowerBound
+                    shouldCapitalizeNext = true
+                    break
+                }
+            }
+
+            guard let drop = dropRange else { break }
+            let prefix = String(text[..<drop.lowerBound])
+            let suffix = String(text[drop.upperBound...])
+            text = prefix + (shouldCapitalizeNext ? capitalizedFirst(suffix) : suffix)
+        }
+        return text
     }
 
     // MARK: - Filler words

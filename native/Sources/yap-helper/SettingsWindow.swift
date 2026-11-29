@@ -34,6 +34,18 @@ final class AppStore: ObservableObject {
     @Published var modelCacheStamp: Int = 0
     @Published var showOnboarding: Bool = false
     @Published var onboardingStep = 0
+    @Published var updateStatus: UpdateStatus = .idle
+    /// The release whose banner was closed. It stays closed for that release only.
+    @Published var dismissedUpdateTag: String? = UserDefaults.standard.string(forKey: AppStore.dismissedUpdateKey) {
+        didSet {
+            guard dismissedUpdateTag != oldValue else { return }
+            UserDefaults.standard.set(dismissedUpdateTag, forKey: AppStore.dismissedUpdateKey)
+        }
+    }
+    /// Set to scroll Settings to the Updates section; cleared once it has scrolled.
+    @Published var focusUpdatesPending = false
+
+    private static let dismissedUpdateKey = "yap.updater.dismissedTag"
 
     /// Pins the walkthrough's demo to one moment, for rendering previews.
     var pinnedDemoPhase: DictationDemoPhase?
@@ -48,6 +60,9 @@ final class AppStore: ObservableObject {
     var onOpenSystemSettings: ((String) -> Void)?
     var onOpenKeyboardSettings: (() -> Void)?
     var onCopyText: ((String) -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    var onInstallUpdate: (() -> Void)?
+    var onOpenReleaseNotes: (() -> Void)?
     var levelProvider: (() -> Float)?
 
     init(config: Config, state: DaemonState) {
@@ -108,6 +123,26 @@ final class AppStore: ObservableObject {
         guard next != config else { return }
         config = next
         onApplyConfig?(next)
+    }
+
+    /// The banner under the top bar: shown while a release is on offer or on its way in, unless
+    /// it was closed for that release.
+    var showsUpdateBanner: Bool {
+        guard let release = updateStatus.availableRelease else { return false }
+        return release.tagName != dismissedUpdateTag
+    }
+
+    func dismissUpdateBanner() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            dismissedUpdateTag = updateStatus.availableRelease?.tagName
+        }
+    }
+
+    /// Shows the Updates section of Settings, banner and all.
+    func revealUpdates() {
+        dismissedUpdateTag = nil
+        selectedTab = .settings
+        focusUpdatesPending = true
     }
 
     func clearHistory() {
@@ -618,6 +653,10 @@ struct MainWindowView: View {
             } else {
                 VStack(spacing: 0) {
                     TopBar(store: store, chrome: chrome)
+                    if store.showsUpdateBanner {
+                        UpdateBanner(store: store)
+                            .transition(.opacity.combined(with: .offset(y: -6)))
+                    }
                     ZStack {
                         switch store.selectedTab {
                         case .home:
@@ -632,6 +671,7 @@ struct MainWindowView: View {
                     .clipped()
                     .animation(.easeOut(duration: 0.14), value: store.selectedTab)
                 }
+                .animation(.easeOut(duration: 0.2), value: store.showsUpdateBanner)
                 .transition(.opacity)
             }
         }
@@ -749,6 +789,158 @@ private struct TabSwitcher: View {
                 .strokeBorder(Surface.faintHairline(scheme), lineWidth: 0.5)
         )
         .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+// MARK: - Updates
+
+enum UpdateAction: Equatable {
+    case check, install, retry, restart
+
+    var title: String {
+        switch self {
+        case .check: return "Check Now"
+        case .install: return "Install & Restart"
+        case .retry: return "Try Again"
+        case .restart: return "Restart Now"
+        }
+    }
+}
+
+/// What the Updates row and the banner say, so the two never disagree.
+extension AppStore {
+    var isDictating: Bool { isRecordingDictation || isTranscribing }
+
+    var updateHeadline: String {
+        switch updateStatus {
+        case .idle:
+            return config.checkForUpdates ? "Checks for new releases every few hours" : "Automatic checks are off"
+        case .checking:
+            return "Checking…"
+        case .upToDate(let checkedAt):
+            return "Up to date · checked \(checkedAt.formatted(date: .omitted, time: .shortened))"
+        case .available(let release):
+            return "Yap \(release.displayVersion) is available"
+        case .downloading(let release, let progress):
+            return "Downloading \(release.displayVersion)… \(Int((progress * 100).rounded()))%"
+        case .installing(let release):
+            return "Installing \(release.displayVersion)…"
+        case .waitingForIdle(let release):
+            return isDictating ? "Waiting to finish dictating…" : "Yap \(release.displayVersion) is ready to install"
+        case .failed(let message, _):
+            return message
+        }
+    }
+
+    var updatePrimaryAction: UpdateAction? {
+        switch updateStatus {
+        case .available: return .install
+        case .failed(_, .some): return .retry
+        case .waitingForIdle: return .restart
+        case .downloading, .installing: return nil
+        case .idle, .checking, .upToDate, .failed(_, nil): return .check
+        }
+    }
+
+    func perform(_ action: UpdateAction) {
+        switch action {
+        case .check: onCheckForUpdates?()
+        case .install, .retry, .restart: onInstallUpdate?()
+        }
+    }
+}
+
+/// A slim card under the top bar while a new release is on offer or on its way in.
+private struct UpdateBanner: View {
+    @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let status = store.updateStatus
+        HStack(spacing: 10) {
+            leadingMark(status)
+            Text(headline(status))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(isFailure(status) ? AnyShapeStyle(Color.red) : AnyShapeStyle(.primary))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(store.updateHeadline)
+            Spacer(minLength: 8)
+            if status.availableRelease != nil, !isFailure(status) {
+                Button("Release Notes") { store.onOpenReleaseNotes?() }
+                    .buttonStyle(QuietButtonStyle())
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            if let action = store.updatePrimaryAction, action != .check {
+                Button(action.title) { store.perform(action) }
+                    .buttonStyle(MatteButtonStyle(prominent: true))
+                    .disabled(action == .restart && store.isDictating)
+            }
+            Button {
+                store.dismissUpdateBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14, height: 14)
+            }
+            .buttonStyle(QuietButtonStyle())
+            .help("Hide until the next release")
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .frame(height: 40)
+        .background(shape.fill(Surface.card(scheme).opacity(scheme == .dark ? 0.85 : 0.9)))
+        .overlay(alignment: .bottom) {
+            if case .downloading(_, let progress) = status {
+                GeometryReader { geo in
+                    Capsule()
+                        .fill(Palette.accent)
+                        .frame(width: max(4, geo.size.width * progress), height: 2)
+                        .animation(.easeOut(duration: 0.25), value: progress)
+                }
+                .frame(height: 2)
+                .padding(.horizontal, 1)
+                .accessibilityHidden(true)
+            }
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Surface.hairline(scheme), lineWidth: 0.5))
+        .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.06), radius: 2, y: 1)
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Update")
+    }
+
+    @ViewBuilder
+    private func leadingMark(_ status: UpdateStatus) -> some View {
+        switch status {
+        case .installing:
+            ProgressView().controlSize(.mini).frame(width: 14)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.red)
+                .frame(width: 14)
+        default:
+            // The caret from the icon, standing in for "something new to read".
+            Capsule().fill(Palette.accent).frame(width: 2.5, height: 15).frame(width: 14)
+        }
+    }
+
+    private func headline(_ status: UpdateStatus) -> String {
+        if case .failed(let message, _) = status { return "Couldn’t update. \(message)" }
+        return store.updateHeadline
+    }
+
+    private func isFailure(_ status: UpdateStatus) -> Bool {
+        if case .failed = status { return true }
+        return false
     }
 }
 
@@ -1790,20 +1982,36 @@ private struct SettingsView: View {
     ]
 
     var body: some View {
-        Form {
-            hotkeySection
-            modelSection
-            textSection
-            feedbackSection
-            autoSendSection
-            vocabularySection
-            replacementsSection
-            appSection
+        ScrollViewReader { proxy in
+            Form {
+                hotkeySection
+                modelSection
+                textSection
+                feedbackSection
+                autoSendSection
+                vocabularySection
+                replacementsSection
+                updatesSection.id(Self.updatesAnchor)
+                appSection
+            }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
+            .onAppear { scrollToUpdatesIfAsked(proxy) }
+            .onChange(of: store.focusUpdatesPending) { scrollToUpdatesIfAsked(proxy) }
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-        .frame(maxWidth: 640)
-        .frame(maxWidth: .infinity)
+    }
+
+    private static let updatesAnchor = "updates"
+
+    private func scrollToUpdatesIfAsked(_ proxy: ScrollViewProxy) {
+        guard store.focusUpdatesPending else { return }
+        // After this layout pass, so the section has a place to scroll to.
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo(Self.updatesAnchor, anchor: .top) }
+            store.focusUpdatesPending = false
+        }
     }
 
     private var hotkeySection: some View {
@@ -2014,6 +2222,28 @@ private struct SettingsView: View {
         }
     }
 
+    private var updatesSection: some View {
+        Section {
+            Toggle(isOn: binding(\.checkForUpdates)) {
+                Text("Check for updates automatically")
+                Text("Notifies you when a new release is available.")
+            }
+            Toggle(isOn: binding(\.autoUpdate)) {
+                Text("Install updates automatically")
+                Text("Downloads and installs new releases in the background when you’re not dictating.")
+            }
+            .disabled(!store.config.checkForUpdates)
+
+            UpdateStatusRow(store: store, version: appVersion)
+        } header: {
+            Text("Updates")
+        } footer: {
+            if case .waitingForIdle = store.updateStatus, store.config.autoUpdate {
+                footnote("Yap restarts on its own once you’ve stepped away for a minute or two.")
+            }
+        }
+    }
+
     private var appSection: some View {
         Section {
             Toggle(isOn: Binding(
@@ -2111,6 +2341,64 @@ private struct SettingsView: View {
         store.updateConfig { $0.replacements[phrase] = replacement }
         newPhrase = ""
         newReplacement = ""
+    }
+}
+
+/// The current version, what the updater is doing, and the one thing to do about it.
+private struct UpdateStatusRow: View {
+    @ObservedObject var store: AppStore
+    let version: String
+
+    var body: some View {
+        let status = store.updateStatus
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Yap \(version)")
+                HStack(spacing: 5) {
+                    if case .checking = status {
+                        ProgressView().controlSize(.mini)
+                    } else if case .installing = status {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(store.updateHeadline)
+                        .font(.system(size: 11))
+                        .foregroundStyle(headlineColor(status))
+                        .monospacedDigit()
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if case .downloading(_, let progress) = status {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                        .frame(maxWidth: 220)
+                        .accessibilityLabel("Download progress")
+                }
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 6) {
+                if status.availableRelease != nil {
+                    Button("Release Notes") { store.onOpenReleaseNotes?() }
+                        .buttonStyle(MatteButtonStyle())
+                }
+                if let action = store.updatePrimaryAction {
+                    Button(action.title) { store.perform(action) }
+                        .buttonStyle(MatteButtonStyle(prominent: action != .check))
+                        .disabled(status.isBusy || (action == .restart && store.isDictating))
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func headlineColor(_ status: UpdateStatus) -> Color {
+        switch status {
+        case .failed: return .red
+        // Orange text this small is too faint on paper; the caret carries the colour instead.
+        case .available, .waitingForIdle: return .primary
+        default: return .secondary
+        }
     }
 }
 

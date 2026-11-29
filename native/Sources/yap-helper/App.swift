@@ -11,6 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         /// Hands-free takes keep recording after the hotkey is released.
         case recording(since: Date, handsFree: Bool)
         case transcribing
+
+        var isIdle: Bool {
+            if case .idle = self { return true }
+            return false
+        }
     }
 
     private static let reopenNotification = Notification.Name("com.yap-dictate.app.reopen")
@@ -28,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let recorder = Recorder()
     private let hud = HUD()
     private let editObserver = EditObserver()
+    private let updater = Updater()
     private var learnedStore = LearnedStore.load()
     private var transcriber: Transcriber!
     private var loadTask: Task<Void, Error>?
@@ -41,7 +47,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var hotkeySuspended = false
 
     private var configError: String?
-    private var phase = Phase.idle
+    private var phase = Phase.idle {
+        didSet {
+            // A staged update waits for this, so it never cuts off a take.
+            if phase.isIdle && !oldValue.isIdle { onUpdater { $0.notifyIdle() } }
+        }
+    }
     private var hotkeyDownAt = Date.distantPast
     private var isCleanTap = false
     private var handsFreeLimitWork: DispatchWorkItem?
@@ -71,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         hud.onStop = { [weak self] in self?.stopButtonClicked() }
 
         setupStoreAndWindow()
+        setupUpdater()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.toolTip = "Yap"
@@ -118,6 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         false
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        onUpdater { $0.installOnQuitIfReady() }
+    }
+
     @objc private func handleReopenNotification() {
         DispatchQueue.main.async { [weak self] in
             self?.openSettings()
@@ -135,11 +151,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         store.onOpenSystemSettings = { [weak self] pane in self?.openSettingsPane(pane) }
         store.onOpenKeyboardSettings = { [weak self] in self?.openKeyboardSettings() }
         store.onCopyText = { [weak self] text in self?.copyTextToClipboard(text) }
+        store.onCheckForUpdates = { [weak self] in self?.onUpdater { $0.checkNow(userInitiated: true) } }
+        store.onInstallUpdate = { [weak self] in self?.onUpdater { $0.installAvailableUpdate() } }
+        store.onOpenReleaseNotes = { [weak self] in self?.onUpdater { $0.openReleaseNotes() } }
         store.levelProvider = { [weak self] in self?.recorder.level ?? 0 }
         self.store = store
 
         windowController = SettingsWindowController(store: store) { isOpen in
             NSApp.setActivationPolicy(isOpen ? .regular : .accessory)
+        }
+    }
+
+    /// The updater is main-actor isolated; everything in this class already runs on the main
+    /// thread, which `assumeIsolated` checks rather than takes on trust.
+    private func onUpdater<T>(_ body: @MainActor (Updater) -> T) -> T {
+        MainActor.assumeIsolated { body(updater) }
+    }
+
+    private func setupUpdater() {
+        let (checks, auto) = (config.checkForUpdates, config.autoUpdate)
+        onUpdater { updater in
+            updater.onStatusChange = { [weak self] status in
+                guard let store = self?.store, store.updateStatus != status else { return }
+                store.updateStatus = status
+            }
+            updater.onOpenUpdateUI = { [weak self] in self?.revealUpdates() }
+            updater.canInstallNow = { [weak self] in self?.phase.isIdle ?? true }
+            updater.start(checkForUpdates: checks, autoUpdate: auto)
+        }
+    }
+
+    /// Opens the window at Settings ▸ Updates.
+    private func revealUpdates() {
+        store?.revealUpdates()
+        openSettings(tab: .settings)
+    }
+
+    @objc private func checkForUpdates() {
+        revealUpdates()
+        onUpdater { $0.checkNow(userInitiated: true) }
+    }
+
+    @objc private func showAvailableUpdate() {
+        revealUpdates()
+    }
+
+    @objc private func restartToUpdate() {
+        onUpdater { $0.installAvailableUpdate() }
+    }
+
+    /// The menu bar's update line, when there is a release on offer or on its way in.
+    private func updateMenuItem() -> NSMenuItem? {
+        switch onUpdater({ $0.status }) {
+        case .available(let release), .failed(_, .some(let release)):
+            return menuItem("Update to \(release.displayVersion)…", symbol: "arrow.down.circle", action: #selector(showAvailableUpdate))
+        case .downloading(let release, let progress):
+            let item = menuItem(
+                "Downloading \(release.displayVersion)… \(Int((progress * 100).rounded()))%", symbol: "arrow.down.circle",
+                action: #selector(showAvailableUpdate))
+            return item
+        case .installing(let release):
+            let item = menuItem("Installing \(release.displayVersion)…", symbol: "arrow.down.circle")
+            item.isEnabled = false
+            return item
+        case .waitingForIdle(let release):
+            return menuItem("Restart to Update to \(release.displayVersion)", symbol: "arrow.clockwise.circle", action: #selector(restartToUpdate))
+        case .idle, .checking, .upToDate, .failed(_, nil):
+            return nil
         }
     }
 
@@ -149,6 +227,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Yap", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let updatesItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        updatesItem.target = self
+        appMenu.addItem(updatesItem)
         appMenu.addItem(.separator())
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettingsTab), keyEquivalent: ",")
         settingsItem.target = self
@@ -249,6 +330,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         if !next.learnFromEdits {
             editObserver.cancel()
+        }
+        if previous.checkForUpdates != next.checkForUpdates || previous.autoUpdate != next.autoUpdate {
+            onUpdater { $0.updatePreferences(checkForUpdates: next.checkForUpdates, autoUpdate: next.autoUpdate) }
         }
 
         store?.hotkeyError = configError
@@ -846,6 +930,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         updateStatusItems()
         menu.addItem(.separator())
 
+        if let update = updateMenuItem() {
+            menu.addItem(update)
+            menu.addItem(.separator())
+        }
+
         let recent = History.recent(5)
         if !recent.isEmpty {
             let submenu = NSMenu()
@@ -890,6 +979,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let settings = menuItem("Settings…", symbol: "slider.horizontal.3", action: #selector(openSettingsTab))
         settings.keyEquivalent = ","
         menu.addItem(settings)
+        menu.addItem(menuItem("Check for Updates…", symbol: "arrow.triangle.2.circlepath", action: #selector(checkForUpdates)))
         let quit = menuItem("Quit Yap", symbol: "power", action: #selector(quit))
         quit.keyEquivalent = "q"
         menu.addItem(quit)

@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.4
+
+- **Built-in auto-updater & update notifications:** Yap checks GitHub Releases automatically and notifies you when a new version is out via a macOS notification, a slim in-window banner, and an "Update to …" item in the menu bar. **Install & Restart** verifies both the SHA-256 checksum and Developer ID signature (same team ID) before swapping the bundle. Opt into **Install updates automatically** in Settings ▸ Updates (or `yap config set autoUpdate true`) to install silently when you've been idle for ~90 seconds so dictation is never interrupted.
+- **Improved spoken self-correction handling:** Catches cross-punctuation verbatim restarts (`"Fix the crash. Fix the crash that happens when..."`), dangling abandoned clauses (`"Can you add an option to? Can you add a setting..."`), and unambiguous spoken retraction cues (`"wait, no,"`, `"no, wait,"`, `"actually, no,"`, `"never mind,"`), plus sentence-atomic neural repair decoding in `DisfluencyCleaner`.
+- Aligned `yap-helper batch-eval` / `batch-transcribe` formatting order with live dictation.
+
+## 0.1.3
 
 - An on/off switch at the top of the menu turns Yap off without quitting: the hotkey goes back to macOS, the screen is not read, and the microphone is released. The model stays loaded, so switching back on is instant. Also `yap on` and `yap off`; `yap status` and `yap doctor` show it. The setting survives restarts.
 - The menu's status line lines up with the items below it.

@@ -375,6 +375,67 @@ final class FormatterTests: XCTestCase {
             "Send to re727@example.com.")
     }
 
+    func testPhase0SentenceRestartsAndRetractionCues() {
+        // Explicit multi-word retraction cues
+        assertFormats(
+            "Ship it today. Wait, no, ship it tomorrow.",
+            "Ship it tomorrow.")
+        assertFormats(
+            "Delete the branch. No, wait, rebase it first.",
+            "Rebase it first.")
+        assertFormats(
+            "Use Redis. Actually, no, use SQLite.",
+            "Use SQLite.")
+        assertFormats(
+            "Open Settings. Never mind, open History.",
+            "Open History.")
+        // Tier 1a: Verbatim cross-punctuation prefix restarts
+        assertFormats(
+            "Can you run auto update? Can you run auto update on startup when there is a new release?",
+            "Can you run auto update on startup when there is a new release?")
+        assertFormats(
+            "We should move the button. We should move the button to the top right of the settings modal.",
+            "We should move the button to the top right of the settings modal.")
+        assertFormats(
+            "Let's check the cache, let's check the cache invalidation logic in the worker.",
+            "Let's check the cache invalidation logic in the worker.")
+        assertFormats(
+            "Fix the crash. Fix the crash that happens when you press the hotkey twice quickly.",
+            "Fix the crash that happens when you press the hotkey twice quickly.")
+        // Tier 1b: Syntactically dangling clauses before `.` / `?`
+        assertFormats(
+            "Can you add an option to? Can you add a setting that lets users disable notifications?",
+            "Can you add a setting that lets users disable notifications?")
+        assertFormats(
+            "I think we should use a. I think we should use a background queue for transcription.",
+            "I think we should use a background queue for transcription.")
+
+        // Hard negatives: MUST NOT be altered!
+        for unchanged in [
+            "Did you run the tests? Did they pass?",
+            "How much has moved? How much of Klee is implemented?",
+            "Did the deploy finish? Did it roll out to all regions without errors?",
+            "Wait, really? Really, we shipped that?",
+            "No way. No way that actually passed on the first try.",
+            "Can you fix the bug? Can you also write a test?",
+            "Can you update the changelog? Can you bump the version in package.json too?",
+            "Can you run the linter? Can you then commit the formatting fixes?",
+            "Can you run it locally? Can you run it in CI too?",
+            "Should we use Redis? Should we use SQLite instead for local caching?",
+            "Does it work on macOS 14? Does it work on macOS 15?",
+            "Can you check the logs? Can you summarize the logs and send them to the team before standup?",
+            "Can you build the app? Can you test the app on Apple Silicon to verify the updater?",
+            "Did you review the PR? Did you merge the PR after CI finished?",
+            "Let's back up the database. Let's migrate the database to the new schema tonight.",
+            "We are having things like browser based. We are having bot.dev.",
+            "Can you check if auto-update is enabled? Can you leave auto-update off by default for new installs?",
+            "Wait, no.",
+            "Never mind.",
+        ] {
+            assertFormats(unchanged, unchanged)
+        }
+    }
+
     func testIsFastEnoughToIgnore() {
         let text = String(repeating: "Um, so the the plan is, uh, simple. First, we build. Second, we ship. ", count: 4)
         let started = Date()
