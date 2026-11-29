@@ -99,26 +99,34 @@ if (identity) {
 }
 
 if (notarize) {
+  const profile = process.env.YAP_NOTARY_PROFILE || 'yap-notary'
   const appleId = process.env.APPLE_ID
   const password = process.env.APPLE_APP_SPECIFIC_PASSWORD
   const teamId = process.env.APPLE_TEAM_ID
-  if (!appleId || !password || !teamId) {
-    console.error('yap: notarization requested, but APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, or APPLE_TEAM_ID is missing.')
-    process.exit(1)
-  }
   console.log(`Notarizing ${dmgName} with Apple notarytool…`)
-  run('xcrun', [
-    'notarytool',
-    'submit',
-    dmgPath,
-    '--apple-id',
-    appleId,
-    '--password',
-    password,
-    '--team-id',
-    teamId,
-    '--wait',
-  ])
+  if (appleId && password && teamId) {
+    run('xcrun', [
+      'notarytool',
+      'submit',
+      dmgPath,
+      '--apple-id',
+      appleId,
+      '--password',
+      password,
+      '--team-id',
+      teamId,
+      '--wait',
+    ])
+  } else {
+    run('xcrun', [
+      'notarytool',
+      'submit',
+      dmgPath,
+      '--keychain-profile',
+      profile,
+      '--wait',
+    ])
+  }
   run('xcrun', ['stapler', 'staple', dmgPath])
   run('xcrun', ['stapler', 'validate', dmgPath])
 }
