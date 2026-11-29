@@ -452,6 +452,41 @@ final class FormatterTests: XCTestCase {
         XCTAssertEqual(SentenceRepairer.shared.repair(keep2), keep2)
     }
 
+    func testIMeanSlotAndPhraseSelfCorrections() {
+        // Real dictated case: stumble word + "I mean" + overlapping phrase anchor
+        assertFormats(
+            "Is there season three in Chainsaw Man? In I mean season two in Chainsaw Man?",
+            "Is there season two in Chainsaw Man?")
+        assertFormats(
+            "Is there season three in Chainsaw Man? I mean season two in Chainsaw Man?",
+            "Is there season two in Chainsaw Man?")
+        // Left content-word anchor splice (short replacement inside longer sentence)
+        assertFormats(
+            "Is there season three in Chainsaw Man? I mean season two.",
+            "Is there season two in Chainsaw Man?")
+        // Right anchor splice
+        assertFormats(
+            "Let's meet on Tuesday at 5. I mean Wednesday at 5.",
+            "Let's meet on Wednesday at 5.")
+        // Full-sentence restart with "I mean"
+        assertFormats(
+            "We should ship it on Friday. I mean we should ship it on Monday.",
+            "We should ship it on Monday.")
+        // Same-category single-token tail replacements
+        assertFormats("Meet me at 5. I mean 6.", "Meet me at 6.")
+        assertFormats("Send it to John. I mean Sarah.", "Send it to Sarah.")
+        assertFormats("Let's ship on Tuesday. I mean Thursday.", "Let's ship on Thursday.")
+        // Hard negatives: discourse "I mean" MUST remain untouched
+        for unchanged in [
+            "It's fine, I mean, really, it's fine.",
+            "Call John, I mean, tomorrow, not today.",
+            "The code is messy. I mean, we should probably refactor it eventually.",
+            "I mean it works great.",
+        ] {
+            assertFormats(unchanged, unchanged)
+        }
+    }
+
     func testIsFastEnoughToIgnore() {
         let text = String(repeating: "Um, so the the plan is, uh, simple. First, we build. Second, we ship. ", count: 4)
         let started = Date()

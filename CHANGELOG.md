@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6
+
+- **Phrase & slot-level `"I mean …"` self-corrections:** Handles spoken mid-phrase corrections like *"Is there season three in Chainsaw Man? In I mean season two in Chainsaw Man?"* → *"Is there season two in Chainsaw Man?"*, *"Let's meet on Tuesday at 5. I mean Wednesday at 5."*, and *"Send it to John. I mean Sarah."* before filler cleanup strips `"I mean"`.
+
 ## 0.1.5
 
 - **Uncued sentence-level self-corrections (`YapRepair-22M`):** Bundled a fast (~2 ms) 22M int8 Core ML cross-encoder alongside `YapFormatter-65M` so when you start a sentence, change your mind, and immediately restate it without saying "scratch that" (e.g. *"Can you run auto update? Can you create an auto-update thing…"*), Yap cleanly drops the false start while keeping legitimate multi-step instructions untouched. Zero overhead on single-sentence dictations.

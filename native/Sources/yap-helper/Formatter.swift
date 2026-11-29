@@ -536,6 +536,188 @@ enum Formatter {
             let replacement = atSentenceStart ? capitalizedFirst(second) : second
             text.replaceSubrange(fullRange, with: replacement)
         }
+        return iMeanSlotRepair(text)
+    }
+
+    /// Handles explicit "I mean ..." sentence and partial-phrase slot corrections:
+    /// - "Is there season three in Chainsaw Man? In I mean season two in Chainsaw Man?" -> "Is there season two in Chainsaw Man?"
+    /// - "Is there season three in Chainsaw Man? I mean season two." -> "Is there season two in Chainsaw Man?"
+    /// - "Let's meet on Tuesday at 5. I mean Wednesday at 5." -> "Let's meet on Wednesday at 5."
+    /// - "Send it to John. I mean Sarah." -> "Send it to Sarah."
+    /// Leaves ordinary discourse "I mean" untouched ("It's fine, I mean, really, it's fine.", "The code is messy. I mean, we should refactor it.").
+    private static let iMeanClauseRegex = regex(
+        #"([.!?]\s+|,\s+)(?:([A-Za-z']{1,12})\s+)?\bi mean\b(,\s*|\s+)([^.!?\n]+[.!?]?)"#)
+    private static let iMeanStumbleWords: Set<String> = [
+        "in", "on", "at", "to", "for", "of", "the", "a", "an", "or", "no", "wait", "sorry", "well",
+        "is", "are", "was", "were", "do", "did", "does", "can", "could", "i", "we", "you", "it",
+    ]
+    private static let iMeanStopWords: Set<String> = [
+        "the", "a", "an", "in", "on", "at", "to", "for", "of", "with", "by", "from", "is", "are", "was", "were",
+        "be", "been", "being", "it", "this", "that", "there", "here", "and", "or", "but", "if", "so", "as",
+        "i", "you", "we", "they", "he", "she", "my", "your", "our", "their", "do", "does", "did", "can", "could",
+        "will", "would", "should", "have", "has", "had",
+    ]
+    private static let weekdaySet: Set<String> = [
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    ]
+    private static let monthSet: Set<String> = [
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+    ]
+
+    private static func iMeanSlotRepair(_ input: String) -> String {
+        var text = input
+        var passes = 0
+        while passes < 4 {
+            passes += 1
+            var applied = false
+            for match in iMeanClauseRegex.matches(in: text, range: text.fullRange) {
+                guard let fullRange = Range(match.range, in: text),
+                    let sepRange = Range(match.range(at: 1), in: text),
+                    let afterCueRange = Range(match.range(at: 3), in: text),
+                    let repRange = Range(match.range(at: 4), in: text)
+                else { continue }
+
+                let sep = String(text[sepRange])
+                let isCommaSep = sep.first == ","
+                let afterCue = String(text[afterCueRange])
+                // Never treat parenthetical ", I mean, ..." as a slot correction.
+                if isCommaSep && afterCue.contains(",") { continue }
+
+                // Locate the immediately preceding sentence S1.
+                let beforeSep = text[..<sepRange.lowerBound]
+                let s1Start = beforeSep.lastIndex(where: { ".!?\n".contains($0) }).map { text.index(after: $0) } ?? text.startIndex
+                let leadingSpaces = text[s1Start..<sepRange.lowerBound].prefix(while: { $0 == " " })
+                let s1ContentStart = text.index(s1Start, offsetBy: leadingSpaces.count)
+                let s1Body = String(text[s1ContentStart..<sepRange.lowerBound])
+                // For mid-sentence ", I mean", never cross ", and " or interfere with "not X, I mean" clauses.
+                if isCommaSep, s1Body.lowercased().contains(", and ") || s1Body.lowercased().contains(", not ") { continue }
+                let tok1 = word.matches(in: s1Body, range: s1Body.fullRange).compactMap { Range($0.range, in: s1Body) }
+                let w1 = tok1.map { s1Body[$0].lowercased().replacingOccurrences(of: "’", with: "'") }
+                guard w1.count >= 2, w1.count <= 28 else { continue }
+
+                // Optional 1-word stumble before "I mean" ("In I mean season two...") must be a short function word or in S1.
+                if match.range(at: 2).location != NSNotFound, let stRange = Range(match.range(at: 2), in: text) {
+                    let stumble = text[stRange].lowercased()
+                    if !iMeanStumbleWords.contains(stumble) && !w1.contains(stumble) { continue }
+                }
+
+                let rawRep = String(text[repRange]).trimmingCharacters(in: .whitespaces)
+                let repTerm: String = rawRep.last.map({ ".!?".contains($0) ? String($0) : "" }) ?? ""
+                let repBody = repTerm.isEmpty ? rawRep : String(rawRep.dropLast()).trimmingCharacters(in: .whitespaces)
+                let tokR = word.matches(in: repBody, range: repBody.fullRange).compactMap { Range($0.range, in: repBody) }
+                let wR = tokR.map { repBody[$0].lowercased().replacingOccurrences(of: "’", with: "'") }
+                guard (1...14).contains(wR.count) else { continue }
+
+                let s1Term: String = isCommaSep ? "" : String(sep.prefix(1))
+                let finalTerm: String = (s1Term == "?" || s1Term == "!") ? s1Term : (!repTerm.isEmpty ? repTerm : s1Term)
+
+                var spliced: String?
+
+                // Strategy 1: Full-sentence replacement (shares opening 2+ words OR >=50% content overlap at similar length).
+                if wR.count >= 3, w1.count >= 3 {
+                    let sameOpening = Array(wR.prefix(2)) == Array(w1.prefix(2))
+                    let c1 = Set(w1.filter { !iMeanStopWords.contains($0) })
+                    let cR = Set(wR.filter { !iMeanStopWords.contains($0) })
+                    let sharedContent = c1.intersection(cR).count
+                    let highOverlap = wR.count >= w1.count - 1 && c1.count >= 2 && Double(sharedContent) / Double(c1.count) >= 0.5
+                    if (sameOpening || highOverlap) && w1 != wR {
+                        spliced = capitalizedFirst(repBody) + finalTerm
+                    }
+                }
+
+                // Strategy 2a: Shared left + right anchor splice inside S1
+                // ("Is there [season three in Chainsaw Man]? In I mean [season two in Chainsaw Man]?").
+                if spliced == nil, wR.count >= 2 {
+                    var bestSpan: (Int, Int)?
+                    var bestScore = 0
+                    for i in 1..<w1.count where w1[i] == wR[0] {
+                        for k in stride(from: min(wR.count - 1, w1.count - i - 1), through: 1, by: -1) {
+                            let suffixR = Array(wR.suffix(k))
+                            for j in (i + k + 1)...w1.count {
+                                if Array(w1[(j - k)..<j]) == suffixR,
+                                    abs((j - i) - wR.count) <= 2,
+                                    Array(w1[i..<j]) != wR
+                                {
+                                    let score = k + 1
+                                    if score > bestScore {
+                                        bestScore = score
+                                        bestSpan = (i, j)
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if let (i, j) = bestSpan {
+                        let beforeAnchor = String(s1Body[..<tok1[i].lowerBound])
+                        let afterAnchor = String(s1Body[tok1[j - 1].upperBound...])
+                        spliced = beforeAnchor + repBody + afterAnchor + finalTerm
+                    }
+                }
+
+                // Strategy 2b: Shared right anchor (k >= 2 words, e.g. "Let's meet on Tuesday at 5. I mean Wednesday at 5.").
+                if spliced == nil, wR.count >= 3 {
+                    outer: for k in stride(from: wR.count - 1, through: 2, by: -1) {
+                        let suffixR = Array(wR.suffix(k))
+                        let leadLen = wR.count - k
+                        for j in stride(from: w1.count, through: k + leadLen, by: -1) {
+                            if Array(w1[(j - k)..<j]) == suffixR {
+                                let startIdx = j - k - leadLen
+                                if Array(w1[startIdx..<j]) != wR {
+                                    let beforeAnchor = String(s1Body[..<tok1[startIdx].lowerBound])
+                                    let afterAnchor = String(s1Body[tok1[j - 1].upperBound...])
+                                    let repFixed = startIdx == 0 ? capitalizedFirst(repBody) : repBody
+                                    spliced = beforeAnchor + repFixed + afterAnchor + finalTerm
+                                    break outer
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Strategy 2c: Shared left content-word anchor ("Is there season three in Chainsaw Man? I mean season two.").
+                if spliced == nil, (2...4).contains(wR.count),
+                    wR[0].count >= 4, !iMeanStopWords.contains(wR[0])
+                {
+                    if let i = w1.indices.last(where: { $0 > 0 && w1[$0] == wR[0] && $0 + wR.count <= w1.count }),
+                        Array(w1[i..<(i + wR.count)]) != wR
+                    {
+                        let beforeAnchor = String(s1Body[..<tok1[i].lowerBound])
+                        let afterAnchor = String(s1Body[tok1[i + wR.count - 1].upperBound...])
+                        spliced = beforeAnchor + repBody + afterAnchor + finalTerm
+                    }
+                }
+
+                // Strategy 3: Same-category single-token tail replacement ("Meet me at 5. I mean 6.", "Send it to John. I mean Sarah.").
+                if spliced == nil, wR.count == 1, let lastTok = tok1.last, let newTok = tokR.first {
+                    let oldWord = String(s1Body[lastTok])
+                    let newWord = String(repBody[newTok])
+                    let oldLow = oldWord.lowercased()
+                    let newLow = newWord.lowercased()
+                    if oldLow != newLow {
+                        let bothNumeric = (oldWord.allSatisfy(\.isNumber) || numberWordSet.contains(oldLow))
+                            && (newWord.allSatisfy(\.isNumber) || numberWordSet.contains(newLow))
+                        let bothProper = oldWord.first?.isUppercase == true && newWord.first?.isUppercase == true
+                            && oldWord != "I" && newWord != "I"
+                        let bothWeekday = weekdaySet.contains(oldLow) && weekdaySet.contains(newLow)
+                        let bothMonth = monthSet.contains(oldLow) && monthSet.contains(newLow)
+                        if bothNumeric || bothProper || bothWeekday || bothMonth {
+                            let beforeLast = String(s1Body[..<lastTok.lowerBound])
+                            let afterLast = String(s1Body[lastTok.upperBound...])
+                            spliced = beforeLast + newWord + afterLast + finalTerm
+                        }
+                    }
+                }
+
+                if let spliced {
+                    text.replaceSubrange(s1ContentStart..<fullRange.upperBound, with: spliced)
+                    applied = true
+                    break
+                }
+            }
+            if !applied { break }
+        }
         return text
     }
 
