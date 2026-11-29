@@ -90,6 +90,7 @@ final class DisfluencyCleaner: @unchecked Sendable {
 
     func warmUp() {
         _ = ensureLoaded()
+        SentenceRepairer.shared.warmUp()
     }
 
     /// Runs neural disfluency + boundary/paragraph/quote formatting on `text`.

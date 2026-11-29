@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5
+
+- **Uncued sentence-level self-corrections (`YapRepair-22M`):** Bundled a fast (~2 ms) 22M int8 Core ML cross-encoder alongside `YapFormatter-65M` so when you start a sentence, change your mind, and immediately restate it without saying "scratch that" (e.g. *"Can you run auto update? Can you create an auto-update thing…"*), Yap cleanly drops the false start while keeping legitimate multi-step instructions untouched. Zero overhead on single-sentence dictations.
+
 ## 0.1.4
 
 - **Built-in auto-updater & update notifications:** Yap checks GitHub Releases automatically and notifies you when a new version is out via a macOS notification, a slim in-window banner, and an "Update to …" item in the menu bar. **Install & Restart** verifies both the SHA-256 checksum and Developer ID signature (same team ID) before swapping the bundle. Opt into **Install updates automatically** in Settings ▸ Updates (or `yap config set autoUpdate true`) to install silently when you've been idle for ~90 seconds so dictation is never interrupted.

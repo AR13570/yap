@@ -426,6 +426,11 @@ enum Dictation {
                 text = DisfluencyCleaner.shared.clean(text)
                 text = Formatter.tidy(text)
             }
+            // 3) Dedicated 22M cross-encoder drops uncued sentence-level self-corrections (0 ms on 1-sentence takes).
+            if useFDT && SentenceRepairer.shared.isAvailable {
+                text = SentenceRepairer.shared.repair(text)
+                text = Formatter.tidy(text)
+            }
             text = Vocabulary.unifyWithinNote(text)
         }
         if let screen {

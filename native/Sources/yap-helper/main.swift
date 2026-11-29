@@ -212,7 +212,11 @@ case "batch-transcribe":
             var text = raw
             if !rawOnly {
                 text = Formatter.format(text)
-                if useFDT { text = DisfluencyCleaner.shared.clean(text) }
+                if useFDT {
+                    text = DisfluencyCleaner.shared.clean(text)
+                    text = SentenceRepairer.shared.repair(text)
+                    text = Formatter.tidy(text)
+                }
             }
             if useVocab && !terms.isEmpty {
                 text = Vocabulary.snap(text, to: terms)

@@ -57,6 +57,12 @@ if (existsSync(path.join(cachedFormatter, 'YapFormatter.mlmodelc')) && existsSyn
   cpSync(cachedFormatter, path.join(contents, 'Resources', 'yap-formatter-65m-coreml'), { recursive: true })
 }
 
+// Bundle the trained 22M int8 Core ML uncued sentence self-repair classifier when present.
+const cachedRepairer = path.join(homedir(), 'Library', 'Application Support', 'FluidAudio', 'Models', 'yap-repair-22m-coreml')
+if (existsSync(path.join(cachedRepairer, 'YapRepair.mlmodelc')) && existsSync(path.join(cachedRepairer, 'vocab.txt'))) {
+  cpSync(cachedRepairer, path.join(contents, 'Resources', 'yap-repair-22m-coreml'), { recursive: true })
+}
+
 // FluidAudio's resource bundle is deliberately left out: it only holds a text-to-speech
 // lexicon, which dictation never loads.
 const executable = path.join(contents, 'MacOS', EXECUTABLE)

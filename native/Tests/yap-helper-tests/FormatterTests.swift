@@ -436,6 +436,22 @@ final class FormatterTests: XCTestCase {
         }
     }
 
+    func testUncuedSentenceRepairerWhenModelPresent() throws {
+        try XCTSkipUnless(SentenceRepairer.shared.isAvailable, "YapRepair-22M model not installed")
+        XCTAssertEqual(
+            SentenceRepairer.shared.repair(
+                "Can you run auto update? Can you create an auto-update thing that just updates the app when there is a new release with an option to enable auto updating and just notification that there is an update also."),
+            "Can you create an auto-update thing that just updates the app when there is a new release with an option to enable auto updating and just notification that there is an update also.")
+        XCTAssertEqual(
+            SentenceRepairer.shared.repair(
+                "Can you email the landlord? Can you text the landlord about the leaking sink before Friday?"),
+            "Can you text the landlord about the leaking sink before Friday?")
+        let keep1 = "Can you build the app? Can you test the app on Apple Silicon to verify the updater?"
+        XCTAssertEqual(SentenceRepairer.shared.repair(keep1), keep1)
+        let keep2 = "Can you check the logs? Can you summarize the logs and send them to the team before standup?"
+        XCTAssertEqual(SentenceRepairer.shared.repair(keep2), keep2)
+    }
+
     func testIsFastEnoughToIgnore() {
         let text = String(repeating: "Um, so the the plan is, uh, simple. First, we build. Second, we ship. ", count: 4)
         let started = Date()
