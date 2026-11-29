@@ -25,28 +25,36 @@
   <img src="docs/images/art-hero.png" width="880" alt="Hold fn, talk, let go: the sentence appears in the message you were writing">
 </p>
 
-- **Local.** Speech never leaves your Mac. The only network request is the one-time model download.
-- **Fast.** NVIDIA Parakeet on the Neural Engine turns a 5 second sentence into text in about 45 ms.
+- **Local.** Audio and screen context are processed on your Mac. The only network request is the one-time speech model download.
+- **Fast.** Fluid Speech Pro / NVIDIA Parakeet on Apple's Neural Engine transcribes short takes in ~50 ms on Apple Silicon, followed by a bundled 65M int8 Core ML formatter.
 - **Goes where you type.** Pastes into the focused text field, or copies to the clipboard when nothing editable has focus.
-- **Knows your words.** Names and jargon on screen (Supabase, shadcn, your teammates) come out spelled right.
-- **Tidy output.** Filler words and stutters are removed, spoken lists become real lists, and "new line" and "scratch that" work.
-- **Free and open source,** under the Apache 2.0 license.
+- **Knows your screen.** Names, file paths, and ticket IDs visible in your front window (`Supabase`, `RE-727`, `FormatterTests.swift`) come out spelled right, and Yap can learn from quick corrections you make after pasting.
+- **Tidy output.** Filler words, stutters, and false starts are cleaned up; long takes split into paragraphs; spoken lists, emails, and developer code spans format cleanly.
+- **Free and open source.** App code is licensed under Apache 2.0.
 
 ## Install
 
-You need macOS 14 or later on Apple Silicon, Node.js 20.11 or later, and the Xcode Command Line Tools (`xcode-select --install`).
+Requires macOS 14+ on Apple Silicon.
+
+### Download the macOS app (recommended)
+
+Grab the latest signed Apple Silicon DMG from [GitHub Releases](https://github.com/xrehpicx/yap/releases/latest) (`Yap-0.1.3-arm64.dmg`), drag **Yap.app** to **Applications**, and open it.
+
+The DMG bundles the 65M Core ML formatting tagger inside `Yap.app`. On first launch, Yap downloads the default speech model (**Fluid Speech Pro**, ~652 MB, 25 European languages) and asks for two permissions:
+
+- **Microphone**, to hear you.
+- **Accessibility**, to notice the hotkey, read screen context when enabled, and paste into the app you are using.
+
+### Build from source (CLI)
+
+If you prefer building locally (requires Node.js 20.11+ and Xcode Command Line Tools via `xcode-select --install`):
 
 ```sh
 npm install -g github:xrehpicx/yap
 yap start
 ```
 
-The first `yap start` compiles the app, which takes a few minutes. It then downloads the speech model (about 450 MB), and macOS asks for two permissions:
-
-- **Microphone**, to hear you.
-- **Accessibility**, to notice the hotkey and paste into the app you are using.
-
-`yap doctor` checks the whole setup and tells you what to fix. `yap install` starts Yap at login. To update, run the install command again; the next `yap` command rebuilds the app.
+`yap doctor` checks the whole setup and tells you what to fix. `yap install` starts Yap at login. To update from source, run the install command again; the next `yap` command rebuilds the app.
 
 ## Use
 
@@ -118,7 +126,7 @@ Parakeet already writes punctuation, capitals and numbers ("$25", "3 o'clock"). 
 | "Look at seven two seven, it's a four oh four" | Look at 727, it's a 404 |
 | "The window is one twenty eight k" | The window is 128k |
 
-"Like" stays where it means something ("feels like", "I like", "something like this"). These are plain text rules, not a language model, so they take well under a millisecond. Turn them off with **Format Text** in the menu bar or `yap config set format false`.
+"Like" stays where it means something ("feels like", "I like", "something like this"). Deterministic text rules handle restarts, spoken commands, emails, paths, and lists in under a millisecond; then a bundled 65M int8 Core ML token tagger handles nuanced disfluencies, quotes, and paragraph breaks without rewriting or hallucinating words. In supported Markdown/chat desktop apps (T3 Code, Claude, ChatGPT, Slack, Discord, Linear, Notion, Obsidian), unambiguous code filenames (`.env`, `Transcriber.swift`) and routes (`/pricing`) are wrapped in backticks, while shells, code editors, iMessage, and WhatsApp stay plain text. Turn formatting off with **Format Text** in the menu bar or `yap config set format false`.
 
 ## Menu bar
 
@@ -173,7 +181,7 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 | --- | --- | --- |
 | `hotkey` | `fn` | See above |
 | `mode` | `hold` | `hold` records while the key is down. `toggle` starts on one press and stops on the next |
-| `model` | `parakeet-v2` | See below |
+| `model` | `fluid-speech-pro` | See below |
 | `paste` | `auto` | `auto` pastes into text fields and copies otherwise. `always` always pastes. `clipboard` only copies |
 | `format` | `true` | Apply the formatting rules above |
 | `sendApps` | `[]` | Bundle IDs of apps where Yap presses Return after pasting; `"*"` means every app |
@@ -189,16 +197,17 @@ Stored in `~/.config/yap/config.json`. Change it with `yap config set <key> <val
 
 ## Models
 
-All are NVIDIA Parakeet models (0.6 B parameters), converted to Core ML by [FluidAudio](https://github.com/FluidInference/FluidAudio). They run on the Neural Engine and download from Hugging Face on first use. Switch with `yap model <id>`.
+Yap runs Core ML speech models on Apple's Neural Engine via [FluidAudio](https://github.com/FluidInference/FluidAudio). They download from Hugging Face on first use. Switch anytime in Settings or with `yap model <id>`.
 
 | Model | Languages | Download |
 | --- | --- | --- |
-| `parakeet-v2` (default) | English | 450 MB |
-| `parakeet-ultra` | 25 European languages | 630 MB |
-| `parakeet-v3` | 25 European languages | 480 MB |
-| `parakeet-unified` | English | 600 MB |
+| `fluid-speech-pro` (default) | 25 European languages | ~652 MB |
+| `parakeet-v2` | English | ~450 MB |
+| `parakeet-ultra` | 25 European languages | ~630 MB |
+| `parakeet-v3` | 25 European languages | ~480 MB |
+| `parakeet-unified` | English | ~600 MB |
 
-Time from letting go of the key to having text, on an M4 Max:
+Warm transcription time on an M4 Max (before pasting):
 
 | Clip | `parakeet-v2` | `parakeet-ultra` | Apple SpeechAnalyzer |
 | --- | --- | --- | --- |
@@ -210,9 +219,9 @@ On the same clips v2 got every technical term right (Redis, Kubernetes, PostgreS
 
 ## Privacy
 
-Audio is recorded only while you hold the hotkey (or during a hands-free take). It is transcribed in memory and is never written to disk or sent anywhere. Transcripts stay on your Mac in `history.jsonl`, unless you turn history off. Yap has no analytics and no account.
+Audio is recorded only while you hold the hotkey (or during a hands-free take). Audio and screen context are processed on your Mac; audio is transcribed in memory and never uploaded. Transcripts stay on your Mac in `history.jsonl` unless you turn history off, and quick post-paste corrections are stored locally when edit learning is enabled. Yap has no analytics and no account.
 
-The Accessibility permission is used for four things: noticing the hotkey, seeing whether a text field has focus, reading the words on screen for [screen context](#screen-context), and sending ⌘V and Return. Screen text stays in memory for the length of one dictation. Yap does not log keystrokes. See [SECURITY.md](SECURITY.md).
+The Accessibility permission is used to watch the hotkey, detect focused text fields, read screen context when enabled (skipping focused secure password fields), and paste text. Screen text stays in memory unless `debug` logging is turned on. Yap does not log keystrokes. See [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
@@ -233,10 +242,11 @@ Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers 
 
 ## License
 
-Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Speech models are downloaded separately and are licensed by their authors under CC-BY-4.0.
+App code is licensed under Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). Speech models are downloaded separately and carry their authors' respective licenses.
 
 ## Credits
 
-- [NVIDIA Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) for the speech models.
-- [FluidAudio](https://github.com/FluidInference/FluidAudio) for the Core ML conversions and the Swift runtime.
+- [FluidVoice Labs](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml) for Fluid Speech Pro Core ML.
+- [NVIDIA Parakeet](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) for the Parakeet speech models.
+- [FluidAudio](https://github.com/FluidInference/FluidAudio) for the Core ML conversions and Swift runtime.
 - [Wispr Flow](https://wisprflow.ai) for showing how good push-to-talk dictation can feel.
