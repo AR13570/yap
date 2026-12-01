@@ -67,9 +67,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         installMainMenu()
         installSignalHandlers()
 
-        let spec = parseHotkey(config.hotkey)
-        state.hotkey = spec.description
-        hotkey = makeHotkeyMonitor(spec: spec)
+        let specs = parseHotkeys(config.hotkeys)
+        setHotkeyState(specs)
+        hotkey = makeHotkeyMonitor(specs: specs)
 
         let model = ModelID(rawValue: config.model) ?? .v2
         if model.rawValue != config.model {
@@ -279,24 +279,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         NSApp.mainMenu = mainMenu
     }
 
-    private func parseHotkey(_ raw: String) -> HotkeySpec {
-        do {
-            configError = nil
-            return try HotkeySpec.parse(raw)
-        } catch {
-            Log.info("config: \(error); falling back to fn")
-            configError = "\(error)"
-            state.error = configError
-            return try! HotkeySpec.parse("fn")
+    /// Parses every configured hotkey, skipping ones that do not parse; with none left, fn.
+    private func parseHotkeys(_ raw: [String]) -> [HotkeySpec] {
+        var (specs, errors) = HotkeySpec.parseAll(raw, limit: Config.maxHotkeys)
+        if specs.isEmpty {
+            specs = [try! HotkeySpec.parse("fn")]
+            errors.append("falling back to fn")
         }
+        for error in errors { Log.info("config: \(error)") }
+        configError = errors.isEmpty ? nil : errors.joined(separator: "; ")
+        if let configError { state.error = configError }
+        return specs
     }
 
-    private func makeHotkeyMonitor(spec: HotkeySpec) -> HotkeyMonitor {
-        let monitor = HotkeyMonitor(spec: spec)
+    private func setHotkeyState(_ specs: [HotkeySpec]) {
+        state.hotkey = specs[0].description
+        state.hotkeys = specs.map(\.description)
+    }
+
+    private func makeHotkeyMonitor(specs: [HotkeySpec]) -> HotkeyMonitor {
+        let monitor = HotkeyMonitor(specs: specs)
         // These fire inside the event tap, which macOS disables if it is slow to return,
         // so the real work is deferred. Escape has to answer synchronously to be swallowed.
-        monitor.onDown = { [weak self] in DispatchQueue.main.async { self?.hotkeyDown() } }
-        monitor.onUp = { [weak self] in DispatchQueue.main.async { self?.hotkeyUp() } }
+        monitor.onDown = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyDown(spec) } }
+        monitor.onUp = { [weak self] spec in DispatchQueue.main.async { self?.hotkeyUp(spec) } }
         monitor.onOtherKey = { [weak self] in DispatchQueue.main.async { self?.otherKeyPressed() } }
         monitor.onEscape = { [weak self] in self?.escapePressed() ?? false }
         monitor.onSpaceWhileHeld = { [weak self] in self?.spaceWhileHeld() ?? false }
@@ -308,17 +314,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         config = next
         config.save()
 
-        if previous.hotkey != next.hotkey {
-            let spec = parseHotkey(next.hotkey)
-            state.hotkey = spec.description
+        if previous.hotkeys != next.hotkeys {
+            let specs = parseHotkeys(next.hotkeys)
+            setHotkeyState(specs)
             let wasRunning = hotkey.isRunning
             hotkey.stop()
-            hotkey = makeHotkeyMonitor(spec: spec)
+            hotkey = makeHotkeyMonitor(specs: specs)
             if wasRunning && !config.paused && !hotkeySuspended {
                 state.accessibility = AXIsProcessTrusted()
                 state.hotkeyActive = state.accessibility && hotkey.start()
             }
-            Log.info("hotkey changed to \(spec.description)")
+            Log.info("hotkeys changed to \(state.hotkeys.joined(separator: ", "))")
         }
 
         if previous.model != next.model, let model = ModelID(rawValue: next.model) {
@@ -565,7 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     // MARK: - Hotkey
 
-    private func hotkeyDown() {
+    private func hotkeyDown(_ spec: HotkeySpec) {
         hotkeyDownAt = Date()
         isCleanTap = true
         // Tapping the hotkey again ends a hands-free take.
@@ -577,11 +583,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .hold:
             if case .idle = phase { beginRecording() }
         case .toggle:
-            if !hotkey.spec.isModifierOnly { toggleRecording() }
+            if !spec.isModifierOnly { toggleRecording() }
         }
     }
 
-    private func hotkeyUp() {
+    private func hotkeyUp(_ spec: HotkeySpec) {
         switch config.mode {
         case .hold:
             guard case .recording(let since, handsFree: false) = phase else { return }
@@ -593,7 +599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         case .toggle:
             // A modifier on its own toggles on a clean tap, so fn+arrow and ⌥-shortcuts still work.
             let held = Date().timeIntervalSince(hotkeyDownAt)
-            if hotkey.spec.isModifierOnly, isCleanTap, held < Self.tapWindow { toggleRecording() }
+            if spec.isModifierOnly, isCleanTap, held < Self.tapWindow { toggleRecording() }
         }
     }
 
@@ -887,8 +893,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             publish(\.state, state)
             publish(\.phaseLabel, label)
             publish(\.statusColor, Color(nsColor: nsColor))
-            publish(\.hotkeyDisplay, hotkey.spec.displayName)
-            publish(\.hotkeyIsModifierOnly, hotkey.spec.isModifierOnly)
+            publish(\.hotkeyDisplay, hotkey.primary.displayName)
+            publish(\.hotkeyIsModifierOnly, hotkey.primary.isModifierOnly)
             publish(\.isRecordingDictation, recording)
             publish(\.isTranscribing, transcribing)
         }
@@ -993,13 +999,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // The dot goes where checkmarks go, so the status lines up with the items below it.
         status.state = .on
         status.onStateImage = StatusDot.image(color)
-        let key = hotkey.spec.displayName
+        let key = hotkey.primary.displayName
         let model = ModelID(rawValue: state.model)?.displayName ?? state.model
         // One line, so the dot stays level with the status.
         let hint =
             config.paused
             ? "\(key) works as usual until Yap is back on"
-            : config.mode == .hold && hotkey.spec.isModifierOnly
+            : config.mode == .hold && hotkey.primary.isModifierOnly
                 ? "Hold \(key) to dictate · Space for hands-free"
                 : "\(config.mode == .hold ? "Hold" : "Press") \(key) to dictate"
         status.toolTip = "Model: \(model)"

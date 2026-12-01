@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Up to five hotkeys:** keep fn and add more keys or shortcuts alongside it, such as Right ⌥ or ⌃⌥Space. Any of them starts a dictation. Add them in Settings, where each preset chip adds or removes its key, or with `yap hotkey add <keys>` and `yap hotkey remove <keys>`. They are stored in the new `extraHotkeys` config key, and existing configs keep working unchanged.
+
 ## 0.1.7
 
 - **Comprehensive spoken self-corrections (single, inline, chained, and multi-correction clips):**

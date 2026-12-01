@@ -96,6 +96,38 @@ struct HotkeySpec {
         let description: String
     }
 
+    /// True when both press exactly the same keys, however they are spelled ("fn" and "globe").
+    func sameKeys(as other: HotkeySpec) -> Bool {
+        requiredBits == other.requiredBits && keyCode == other.keyCode
+    }
+
+    /// True when both strings parse to the same keys. Unparseable strings only match themselves.
+    static func same(_ a: String, _ b: String) -> Bool {
+        guard let left = try? parse(a), let right = try? parse(b) else { return a == b }
+        return left.sameKeys(as: right)
+    }
+
+    /// Parses several hotkeys, keeping the order they are given in. Ones that do not parse or
+    /// repeat an earlier one are skipped, and only the first `limit` are kept; `errors` says why.
+    static func parseAll(_ texts: [String], limit: Int) -> (specs: [HotkeySpec], errors: [String]) {
+        var specs: [HotkeySpec] = []
+        var errors: [String] = []
+        for text in texts {
+            do {
+                let spec = try parse(text)
+                if specs.contains(where: { $0.sameKeys(as: spec) }) { continue }
+                guard specs.count < limit else {
+                    errors.append("only \(limit) hotkeys are allowed; ignoring \"\(text)\"")
+                    continue
+                }
+                specs.append(spec)
+            } catch {
+                errors.append("\(error)")
+            }
+        }
+        return (specs, errors)
+    }
+
     static func parse(_ text: String) throws -> HotkeySpec {
         var spec = HotkeySpec()
         let tokens = text.lowercased().split(separator: "+").map {
@@ -130,14 +162,17 @@ struct HotkeySpec {
 }
 
 /// Watches the keyboard with a session event tap and reports hotkey transitions.
+/// Any of `specs` starts a take; while one is held the others are ignored.
 /// Needs the Accessibility permission; `start()` returns false until it is granted.
 final class HotkeyMonitor {
     /// Marks events this process posts, so the tap can ignore its own ⌘V.
     static let syntheticEventTag: Int64 = 0x7961_7021
 
-    var spec: HotkeySpec
-    var onDown: (() -> Void)?
-    var onUp: (() -> Void)?
+    /// The hotkeys, the main one first. Never empty.
+    let specs: [HotkeySpec]
+    /// Called with the hotkey that was pressed, and later with the same one when it is released.
+    var onDown: ((HotkeySpec) -> Void)?
+    var onUp: ((HotkeySpec) -> Void)?
     /// A different key was pressed while a modifier-only hotkey was held.
     var onOtherKey: (() -> Void)?
     /// Escape was pressed. Return true to swallow it.
@@ -148,12 +183,17 @@ final class HotkeyMonitor {
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
-    private var isDown = false
+    /// The hotkey being held, if any.
+    private var held: HotkeySpec?
     private var swallowSpaceUp = false
 
-    init(spec: HotkeySpec) {
-        self.spec = spec
+    init(specs: [HotkeySpec]) {
+        precondition(!specs.isEmpty, "HotkeyMonitor needs at least one hotkey")
+        self.specs = specs
     }
+
+    /// The main hotkey, the one menus and hints name.
+    var primary: HotkeySpec { specs[0] }
 
     var isRunning: Bool { tap != nil }
 
@@ -189,12 +229,12 @@ final class HotkeyMonitor {
         CFMachPortInvalidate(tap)
         self.tap = nil
         source = nil
-        isDown = false
+        held = nil
         swallowSpaceUp = false
     }
 
-    /// Returns true when the event should be swallowed.
-    private func handle(type: CGEventType, event: CGEvent) -> Bool {
+    /// Returns true when the event should be swallowed. Internal so tests can drive it.
+    func handle(type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return false
@@ -204,42 +244,49 @@ final class HotkeyMonitor {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         switch type {
         case .flagsChanged:
-            guard spec.isModifierOnly else { return false }
-            let matches = spec.modifiersMatch(event.flags)
-            if matches && !isDown {
-                isDown = true
-                onDown?()
-            } else if !matches && isDown {
-                isDown = false
-                onUp?()
+            if let held {
+                // A key combo ends on its key's release, not on modifier changes.
+                guard held.isModifierOnly else { return false }
+                if held.modifiersMatch(event.flags) { return false }
+                self.held = nil
+                onUp?(held)
+            }
+            // Releasing one modifier hotkey can leave another one exactly held (⌃⌥ → ⌃).
+            if let match = specs.first(where: { $0.isModifierOnly && $0.modifiersMatch(event.flags) }) {
+                held = match
+                onDown?(match)
             }
             return false
 
         case .keyDown:
             if keyCode == 53, onEscape?() == true { return true }
-            if let hotkey = spec.keyCode {
-                guard keyCode == hotkey else { return false }
-                if isDown { return true }  // key repeat while held
-                guard spec.modifiersMatch(event.flags) else { return false }
-                isDown = true
-                onDown?()
-                return true
+            if let held {
+                if let hotkey = held.keyCode {
+                    // Key repeat while held; other keys pass through untouched.
+                    return keyCode == hotkey
+                }
+                if keyCode == 49, onSpaceWhileHeld?() == true {
+                    swallowSpaceUp = true
+                    return true
+                }
+                onOtherKey?()
+                return false
             }
-            if isDown, keyCode == 49, onSpaceWhileHeld?() == true {
-                swallowSpaceUp = true
-                return true
+            guard let match = specs.first(where: { $0.keyCode == keyCode && $0.modifiersMatch(event.flags) }) else {
+                return false
             }
-            if isDown { onOtherKey?() }
-            return false
+            held = match
+            onDown?(match)
+            return true
 
         case .keyUp:
             if keyCode == 49, swallowSpaceUp {
                 swallowSpaceUp = false
                 return true
             }
-            guard let hotkey = spec.keyCode, keyCode == hotkey, isDown else { return false }
-            isDown = false
-            onUp?()
+            guard let held, let hotkey = held.keyCode, keyCode == hotkey else { return false }
+            self.held = nil
+            onUp?(held)
             return true
 
         default:

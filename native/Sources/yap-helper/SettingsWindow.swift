@@ -151,8 +151,52 @@ final class AppStore: ObservableObject {
     }
 
     var usesFnKey: Bool {
-        let parts = config.hotkey.lowercased().split(separator: "+")
-        return parts.contains("fn") || parts.contains("globe")
+        config.hotkeys.contains { hotkey in
+            let parts = hotkey.lowercased().split(separator: "+")
+            return parts.contains("fn") || parts.contains("globe")
+        }
+    }
+
+    var canAddHotkey: Bool { config.hotkeys.count < Config.maxHotkeys }
+
+    func hasHotkey(_ spec: String) -> Bool {
+        config.hotkeys.contains { HotkeySpec.same($0, spec) }
+    }
+
+    /// Puts a recorded hotkey in slot `index`, or adds it when `index` is nil.
+    /// A hotkey that is already in another slot moves rather than appearing twice.
+    func setHotkey(_ spec: String, at index: Int?) {
+        updateConfig { config in
+            var hotkeys = config.hotkeys
+            if let index, hotkeys.indices.contains(index) {
+                hotkeys[index] = spec
+                hotkeys = hotkeys.enumerated()
+                    .filter { $0.offset == index || !HotkeySpec.same($0.element, spec) }
+                    .map(\.element)
+            } else if !hotkeys.contains(where: { HotkeySpec.same($0, spec) }) && hotkeys.count < Config.maxHotkeys {
+                hotkeys.append(spec)
+            }
+            config.hotkeys = hotkeys
+        }
+    }
+
+    /// Removes a hotkey; the last one always stays.
+    func removeHotkey(at index: Int) {
+        updateConfig { config in
+            var hotkeys = config.hotkeys
+            guard hotkeys.count > 1, hotkeys.indices.contains(index) else { return }
+            hotkeys.remove(at: index)
+            config.hotkeys = hotkeys
+        }
+    }
+
+    /// A preset chip adds its hotkey, or removes it when it is already there.
+    func toggleHotkey(_ spec: String) {
+        if let index = config.hotkeys.firstIndex(where: { HotkeySpec.same($0, spec) }) {
+            removeHotkey(at: index)
+        } else {
+            setHotkey(spec, at: nil)
+        }
     }
 
     /// macOS is set to do something else with fn, which would fire alongside Yap.
@@ -602,6 +646,7 @@ private struct ChipBody: View {
     let configuration: ButtonStyleConfiguration
     let selected: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var isEnabled
     @State private var hovering = false
 
     var body: some View {
@@ -618,8 +663,10 @@ private struct ChipBody: View {
                         : Surface.control(scheme, hovering: hovering, pressed: configuration.isPressed)))
             .overlay(
                 shape.strokeBorder(selected ? Palette.accent.opacity(0.55) : Surface.hairline(scheme), lineWidth: 0.5))
+            // A selected chip that cannot be removed (the last hotkey) keeps its full colour.
+            .opacity(isEnabled || selected ? 1 : 0.4)
             .contentShape(shape)
-            .onHover { hovering = $0 }
+            .onHover { hovering = $0 && isEnabled }
             .animation(.easeOut(duration: 0.12), value: hovering)
     }
 }
@@ -1971,6 +2018,8 @@ private struct SettingsView: View {
     @State private var newWord = ""
     @State private var newPhrase = ""
     @State private var newReplacement = ""
+    /// Which hotkey recorder is listening: a slot, `.some(nil)` for the add button, or nil for none.
+    @State private var recordingSlot: Int?? = nil
 
     private let presets: [(label: String, spec: String)] = [
         ("fn", "fn"),
@@ -2014,23 +2063,60 @@ private struct SettingsView: View {
         }
     }
 
+    /// Slot `nil` is the "add a key" recorder.
+    private func hotkeyRecorder(_ display: String?, slot: Int?) -> some View {
+        HotkeyRecorder(
+            currentDisplay: display,
+            disabled: recordingSlot != nil && recordingSlot != .some(slot),
+            onSuspend: { suspended in
+                recordingSlot = suspended ? .some(slot) : nil
+                store.onSuspendHotkey?(suspended)
+            },
+            onRecorded: { spec in store.setHotkey(spec, at: slot) }
+        )
+    }
+
     private var hotkeySection: some View {
         Section {
-            LabeledContent("Dictation key") {
-                HotkeyRecorder(
-                    currentDisplay: store.hotkeyDisplay,
-                    onSuspend: { store.onSuspendHotkey?($0) },
-                    onRecorded: { spec in store.updateConfig { $0.hotkey = spec } }
-                )
+            let hotkeys = store.config.hotkeys
+            ForEach(Array(hotkeys.enumerated()), id: \.offset) { index, hotkey in
+                LabeledContent(index == 0 ? "Dictation key" : "Or") {
+                    HStack(spacing: 6) {
+                        hotkeyRecorder((try? HotkeySpec.parse(hotkey))?.displayName ?? hotkey, slot: index)
+                        if hotkeys.count > 1 {
+                            Button {
+                                store.removeHotkey(at: index)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(recordingSlot != nil)
+                            .help("Remove this key")
+                            .accessibilityLabel("Remove \(hotkey)")
+                        }
+                    }
+                }
+            }
+
+            if store.canAddHotkey {
+                LabeledContent {
+                    hotkeyRecorder(nil, slot: nil)
+                } label: {
+                    Text("Up to \(Config.maxHotkeys) keys, any of them starts a dictation")
+                        .foregroundStyle(.secondary)
+                }
             }
 
             LabeledContent("Presets") {
                 HStack(spacing: 5) {
                     ForEach(presets, id: \.spec) { preset in
+                        let selected = store.hasHotkey(preset.spec)
                         Button(preset.label) {
-                            store.updateConfig { $0.hotkey = preset.spec }
+                            store.toggleHotkey(preset.spec)
                         }
-                        .buttonStyle(ChipButtonStyle(selected: store.config.hotkey == preset.spec))
+                        .buttonStyle(ChipButtonStyle(selected: selected))
+                        .disabled(selected ? hotkeys.count <= 1 : !store.canAddHotkey)
                     }
                 }
             }
@@ -2551,8 +2637,10 @@ private struct AppIconView: View {
 // MARK: - Hotkey recorder
 
 /// Shows the hotkey as a key; click Change and press the key or shortcut you want instead.
+/// With no current hotkey it is an Add button for another one.
 private struct HotkeyRecorder: View {
-    let currentDisplay: String
+    let currentDisplay: String?
+    var disabled = false
     let onSuspend: (Bool) -> Void
     let onRecorded: (String) -> Void
 
@@ -2569,10 +2657,15 @@ private struct HotkeyRecorder: View {
                     .foregroundStyle(Palette.accent)
                 Button("Cancel") { stopRecording() }
                     .controlSize(.small)
-            } else {
+            } else if let currentDisplay {
                 Keycap(label: currentDisplay)
                 Button("Change…") { startRecording() }
                     .controlSize(.small)
+                    .disabled(disabled)
+            } else {
+                Button("Add Key…") { startRecording() }
+                    .controlSize(.small)
+                    .disabled(disabled)
             }
         }
         .onDisappear { stopRecording() }
