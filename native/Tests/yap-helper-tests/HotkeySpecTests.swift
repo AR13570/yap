@@ -76,6 +76,7 @@ final class HotkeyDisplayNameTests: XCTestCase {
 
 final class MultipleHotkeyTests: XCTestCase {
     private let fn = CGEventFlags.maskSecondaryFn.rawValue
+    private let cmd = CGEventFlags.maskCommand.rawValue
     private let opt = CGEventFlags.maskAlternate.rawValue
     private let ctrl = CGEventFlags.maskControl.rawValue
     private let rightOption: UInt64 = 0x40
@@ -110,6 +111,9 @@ final class MultipleHotkeyTests: XCTestCase {
         XCTAssertEqual(config.extraHotkeys.count, Config.maxHotkeys - 1)
         config.hotkeys = []
         XCTAssertEqual(config.hotkeys, ["fn"])
+        // The main key repeated in the extras, however it is spelled, is kept once.
+        config.hotkeys = ["right_option", "f18", "Right-Option", "f18"]
+        XCTAssertEqual(config.hotkeys, ["right_option", "f18"])
     }
 
     func testEitherHotkeyStartsAndEndsATake() throws {
@@ -143,6 +147,63 @@ final class MultipleHotkeyTests: XCTestCase {
         XCTAssertEqual(log.events, ["down f18", "up f18"])
     }
 
+    func testMouseButtonsParseAndDisplay() throws {
+        XCTAssertEqual(try HotkeySpec.parse("middle_click").mouseButton, 2)
+        XCTAssertEqual(try HotkeySpec.parse("mouse4").mouseButton, 3)
+        XCTAssertEqual(try HotkeySpec.parse("cmd+mouse_forward").mouseButton, 4)
+        XCTAssertFalse(try HotkeySpec.parse("middle_click").isModifierOnly)
+        XCTAssertThrowsError(try HotkeySpec.parse("a+middle_click"))
+        XCTAssertThrowsError(try HotkeySpec.parse("mouse_back+mouse_forward"))
+        XCTAssertTrue(HotkeySpec.same("middle_click", "mouse3"))
+        XCTAssertFalse(HotkeySpec.same("middle_click", "cmd+middle_click"))
+        XCTAssertEqual(try HotkeySpec.parse("middle_click").displayName, "Middle Click")
+        XCTAssertEqual(try HotkeySpec.parse("cmd+mouse_back").displayName, "⌘ Mouse Back")
+        XCTAssertEqual(HotkeySpec.mouseToken(for: 3), "mouse_back")
+        XCTAssertNil(HotkeySpec.mouseToken(for: 0))
+        XCTAssertNil(HotkeySpec.mouseToken(for: 5))
+    }
+
+    func testMouseButtonHotkeys() throws {
+        let (monitor, log) = try makeMonitor(["fn", "middle_click", "cmd+mouse_back"])
+        XCTAssertTrue(mouse(monitor, button: 2, down: true, flags: 0))
+        XCTAssertFalse(key(monitor, 0, down: true, flags: 0))  // typing while it is held passes through
+        XCTAssertTrue(mouse(monitor, button: 2, down: false, flags: 0))
+        XCTAssertEqual(log.events, ["down middle_click", "up middle_click"])
+
+        log.events = []
+        XCTAssertFalse(mouse(monitor, button: 3, down: true, flags: 0))  // needs ⌘
+        XCTAssertFalse(mouse(monitor, button: 3, down: false, flags: 0))
+        XCTAssertTrue(mouse(monitor, button: 3, down: true, flags: cmd))
+        XCTAssertTrue(mouse(monitor, button: 3, down: false, flags: cmd))
+        XCTAssertFalse(mouse(monitor, button: 4, down: true, flags: 0))  // not a hotkey
+        XCTAssertEqual(log.events, ["down cmd+mouse_back", "up cmd+mouse_back"])
+
+        // A middle click while fn is held is just a click.
+        log.events = []
+        flagsChanged(monitor, fn)
+        XCTAssertFalse(mouse(monitor, button: 2, down: true, flags: fn))
+        XCTAssertFalse(mouse(monitor, button: 2, down: false, flags: fn))
+        flagsChanged(monitor, 0)
+        XCTAssertEqual(log.events, ["down fn", "up fn"])
+    }
+
+    func testLettingGoOfPartOfANestedHotkeyDoesNotStartTheSmallerOne() throws {
+        let (monitor, log) = try makeMonitor(["ctrl", "ctrl+opt"])
+        flagsChanged(monitor, ctrl)
+        flagsChanged(monitor, ctrl | opt)  // adding ⌥ moves on to ⌃⌥
+        flagsChanged(monitor, ctrl)  // letting go of ⌥ ends ⌃⌥ without starting ⌃
+        flagsChanged(monitor, 0)
+        XCTAssertEqual(log.events, ["down ctrl", "up ctrl", "down ctrl+opt", "up ctrl+opt"])
+
+        // Holding fn through an unrelated modifier does not restart it either.
+        let (fnMonitor, fnLog) = try makeMonitor(["fn"])
+        flagsChanged(fnMonitor, fn)
+        flagsChanged(fnMonitor, fn | ctrl)
+        flagsChanged(fnMonitor, fn)
+        flagsChanged(fnMonitor, 0)
+        XCTAssertEqual(fnLog.events, ["down fn", "up fn"])
+    }
+
     func testOtherKeysPassThroughWhenNothingIsHeld() throws {
         let (monitor, log) = try makeMonitor(["fn", "ctrl+opt+space"])
         XCTAssertFalse(key(monitor, 49, down: true, flags: 0))
@@ -170,6 +231,16 @@ final class MultipleHotkeyTests: XCTestCase {
         event.type = .flagsChanged
         event.flags = CGEventFlags(rawValue: flags)
         _ = monitor.handle(type: .flagsChanged, event: event)
+    }
+
+    @discardableResult
+    private func mouse(_ monitor: HotkeyMonitor, button: Int64, down: Bool, flags: UInt64) -> Bool {
+        let event = CGEvent(
+            mouseEventSource: nil, mouseType: down ? .otherMouseDown : .otherMouseUp, mouseCursorPosition: .zero,
+            mouseButton: CGMouseButton(rawValue: UInt32(button))!)!
+        event.setIntegerValueField(.mouseEventButtonNumber, value: button)
+        event.flags = CGEventFlags(rawValue: flags)
+        return monitor.handle(type: down ? .otherMouseDown : .otherMouseUp, event: event)
     }
 
     @discardableResult

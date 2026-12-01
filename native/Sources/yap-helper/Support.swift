@@ -175,13 +175,17 @@ struct Config: Codable, Equatable {
 
     var usesVocabulary: Bool { screenContext || !vocabulary.isEmpty }
 
-    /// Every hotkey, the main one first. Setting it makes the first one the main hotkey;
-    /// an empty list falls back to fn.
+    /// Every hotkey, the main one first. Setting it makes the first one the main hotkey and drops
+    /// repeats, however they are spelled; an empty list falls back to fn.
     var hotkeys: [String] {
         get { [hotkey] + extraHotkeys }
         set {
-            hotkey = newValue.first ?? "fn"
-            extraHotkeys = Array(newValue.dropFirst().prefix(Self.maxHotkeys - 1))
+            var unique: [String] = []
+            for hotkey in newValue where !unique.contains(where: { HotkeySpec.same($0, hotkey) }) {
+                unique.append(hotkey)
+            }
+            hotkey = unique.first ?? "fn"
+            extraHotkeys = Array(unique.dropFirst().prefix(Self.maxHotkeys - 1))
         }
     }
 

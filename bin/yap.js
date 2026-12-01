@@ -383,7 +383,12 @@ async function hotkey(args) {
     console.log(`hotkeys = ${JSON.stringify(remaining)}`)
     return restartIfRunning()
   }
-  await setConfig('hotkey', args.join('+'))
+  // Promoting an extra hotkey to the main one takes it out of the extras.
+  const key = checkHotkey(args.join('+'))
+  const extraHotkeys = config.extraHotkeys.filter((extra) => checkHotkey(extra) !== key)
+  writeConfig({ ...readConfig(), hotkey: key, extraHotkeys })
+  console.log(`hotkey = ${JSON.stringify(key)}`)
+  await restartIfRunning()
 }
 
 /** Resolves "Slack" or "com.tinyspeck.slackmacgap" to a bundle identifier. */

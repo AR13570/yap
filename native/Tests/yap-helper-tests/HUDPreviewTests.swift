@@ -37,3 +37,27 @@ final class HUDPreviewTests: XCTestCase {
         print("HUD previews: \(directory.path)")
     }
 }
+
+final class ClickSoundTests: XCTestCase {
+    func testClicksAreShortAndPlayable() throws {
+        for sound in [Click.press, Click.release] {
+            let sound = try XCTUnwrap(sound)
+            XCTAssertEqual(sound.duration, Click.duration, accuracy: 0.002)
+        }
+    }
+
+    func testReleaseIsSofterThanPress() {
+        let press = Click.samples(tone: 2_600, body: 190, level: 0.55)
+        let release = Click.samples(tone: 1_900, body: 150, level: 0.35)
+        XCTAssertEqual(press.map(abs).max() ?? 0, 0.55, accuracy: 0.01)
+        XCTAssertLessThan(release.map(abs).max() ?? 0, press.map(abs).max() ?? 0)
+        XCTAssertEqual(press.last ?? 1, 0, accuracy: 0.001, "fades out, so it ends without a pop")
+    }
+
+    func testLatchIsTwoClicks() throws {
+        let latch = Click.latchSamples()
+        XCTAssertEqual(Double(latch.count) / Click.sampleRate, Click.latchGap + Click.duration, accuracy: 0.001)
+        XCTAssertLessThanOrEqual(latch.map(abs).max() ?? 2, 1)
+        XCTAssertNotNil(Click.latch)
+    }
+}

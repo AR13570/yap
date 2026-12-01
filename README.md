@@ -70,7 +70,7 @@ Press **Esc** while recording to cancel. If a dictation went somewhere unexpecte
 
 ### Hands-free
 
-While holding fn, tap **Space**. Let go and keep talking; stop with the button on the pill or another tap of fn.
+**Double-tap fn**, or tap **Space** while holding it. Let go and keep talking; stop with the button on the pill or another tap of fn. Double-tapping works with whatever your dictation key is, including shortcuts and mouse buttons; Space only works with keys like fn and Right ⌥ that are held on their own.
 
 <p align="center">
   <img src="docs/images/art-hands-free.png" width="880" alt="Hold fn and tap Space, then keep talking; the pill shows a stop button">
@@ -167,10 +167,11 @@ The pill follows your system appearance: ink on paper in light mode, paper on in
 
 `yap hotkey right_option`, `yap hotkey ctrl+opt+space`, `yap hotkey f18`.
 
-You can have up to five hotkeys, and any of them starts a dictation. Add them in Settings, where each preset chip adds or removes its key, or with `yap hotkey add right_option` and `yap hotkey remove right_option`. `yap hotkey` lists them, the main one first. The main one is what Yap's menu and hints show.
+You can have up to five hotkeys, and any of them starts a dictation. Add them in Settings (click + and press a key or click a mouse button; click a key to change it, or hover it to remove it; each preset chip adds or removes its key), or with `yap hotkey add right_option` and `yap hotkey remove right_option`. `yap hotkey` lists them, the main one first. The main one is what Yap's menu and hints show.
 
 - A modifier on its own: `fn`, `ctrl`, `opt`, `cmd`, `shift`, or one side only, such as `right_option` or `left_command`.
 - Modifiers plus a key: letters, digits, `space`, `tab`, `return`, `f1`–`f20`.
+- A mouse button, alone or with modifiers: `middle_click`, `mouse_back` or `mouse_forward` (the side buttons), e.g. `yap hotkey add middle_click`. Yap takes that button over, so a middle-click hotkey no longer opens links in new tabs.
 
 With a modifier-only hotkey, pressing any key other than Space while you hold it cancels the take, so shortcuts like fn+arrow keep working.
 
