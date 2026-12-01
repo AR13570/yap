@@ -1,16 +1,13 @@
 import AppKit
 
 /// Yap's sounds: a short mechanical click as a take starts, like a key going down, and a softer,
-/// lower one as it ends, like the key coming back up. A double tap that turns on hands-free answers
-/// with a brighter click-click, like a latch catching. Synthesised once, so there is no audio file
-/// to ship.
+/// lower one as it ends, like the key coming back up. The second tap of a double tap, which turns
+/// on hands-free, answers with a brighter click, like a latch catching. Synthesised once, so there
+/// is no audio file to ship.
 enum Click {
     static let press = sound(tone: 2_600, body: 190, level: 0.55)
     static let release = sound(tone: 1_900, body: 150, level: 0.35)
     static let latch = NSSound(data: wav(latchSamples()))
-
-    /// The gap between the two clicks of the latch.
-    static let latchGap = 0.055
 
     static let sampleRate = 44_100.0
     /// Long enough for the body of the click to die away.
@@ -55,15 +52,9 @@ enum Click {
         }
     }
 
-    /// Two quick, brighter clicks, the second a little higher and quieter.
+    /// One click, higher than the press click, so a double tap is heard as two different clicks.
     static func latchSamples() -> [Float] {
-        let first = samples(tone: 3_100, body: 230, level: 0.45)
-        let second = samples(tone: 3_500, body: 260, level: 0.38)
-        let offset = Int(sampleRate * latchGap)
-        var mixed = [Float](repeating: 0, count: offset + second.count)
-        for (n, value) in first.enumerated() { mixed[n] += value }
-        for (n, value) in second.enumerated() { mixed[offset + n] += value }
-        return mixed
+        samples(tone: 3_400, body: 250, level: 0.45)
     }
 
     /// 16-bit mono PCM in a WAV container, which NSSound reads from memory.

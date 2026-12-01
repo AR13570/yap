@@ -54,10 +54,8 @@ final class ClickSoundTests: XCTestCase {
         XCTAssertEqual(press.last ?? 1, 0, accuracy: 0.001, "fades out, so it ends without a pop")
     }
 
-    func testLatchIsTwoClicks() throws {
-        let latch = Click.latchSamples()
-        XCTAssertEqual(Double(latch.count) / Click.sampleRate, Click.latchGap + Click.duration, accuracy: 0.001)
-        XCTAssertLessThanOrEqual(latch.map(abs).max() ?? 2, 1)
-        XCTAssertNotNil(Click.latch)
+    func testLatchIsOneClick() throws {
+        let latch = try XCTUnwrap(Click.latch)
+        XCTAssertEqual(latch.duration, Click.duration, accuracy: 0.002)
     }
 }
